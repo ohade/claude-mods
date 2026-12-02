@@ -139,16 +139,60 @@ class SdkLandingTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, 'checked SDK input must enable a healthy cold landing:\n' + result.stderr)
         proof = json.loads(self.receipt.read_text())['sdk']['track']
         self.assertEqual(proof['version'], VERSION)
+        self.assertEqual(proof['engine_version'], VERSION)
         self.assertEqual(proof['manifest_sha256'], hashlib.sha256(self.manifest.read_bytes()).hexdigest())
         self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), self.target)
+        self.assertEqual(self.warnings(result), [])
 
     def test_changed_sdk_bytes_are_refused(self):
         (self.sdk / 'track/.claude-plugin/types/claude-code-tools/index.d.ts').write_text('// altered\n')
         self.assert_refused('SDK hash mismatch')
 
-    def test_engine_version_mismatch_is_refused(self):
+    @staticmethod
+    def warnings(result):
+        return [line for line in result.stderr.splitlines() if line.startswith('land: warning: ')]
+
+    def assert_newer_engine_lands(self, engine):
+        self.env['FIXTURE_ENGINE_VERSION'] = engine
+        result = self.land()
+        self.assertEqual(result.returncode, 0, f'newer engine {engine} must land:\n' + result.stderr)
+        self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), self.target)
+        proof = json.loads(self.receipt.read_text())['sdk']['track']
+        self.assertEqual(proof, {'version': VERSION, 'engine_version': engine,
+                                 'manifest_sha256': hashlib.sha256(self.manifest.read_bytes()).hexdigest()})
+        warnings = self.warnings(result)
+        self.assertEqual(len(warnings), 1, result.stderr)
+        self.assertIn(engine, warnings[0])
+        self.assertIn(VERSION, warnings[0])
+
+    def test_newer_patch_engine_lands_with_one_warning(self):
+        self.assert_newer_engine_lands('2.1.305')
+
+    def test_newer_engine_compares_integers_not_strings(self):
+        self.assert_newer_engine_lands('2.1.1000')
+
+    def test_newer_minor_engine_lands_with_one_warning(self):
+        self.assert_newer_engine_lands('2.2.0')
+
+    def test_newer_major_engine_lands_with_one_warning(self):
+        self.assert_newer_engine_lands('3.0.0')
+
+    def test_older_engine_is_refused(self):
+        # 2.1.99 is older by integers but newer by string order.
+        for engine in ('2.1.303', '2.0.999', '2.1.99'):
+            with self.subTest(engine=engine):
+                self.env['FIXTURE_ENGINE_VERSION'] = engine
+                self.assert_refused_alone('SDK version mismatch')
+
+    def test_newer_engine_with_altered_sdk_bytes_is_refused(self):
+        (self.sdk / 'track/.claude-plugin/types/claude-code-tools/index.d.ts').write_text('// altered\n')
         self.env['FIXTURE_ENGINE_VERSION'] = '2.1.305'
-        self.assert_refused('SDK version mismatch')
+        self.assert_refused_alone('SDK hash mismatch')
+
+    def test_invalid_pinned_version_is_refused_with_an_explicit_root(self):
+        packet = json.loads(self.manifest.read_text())
+        self.manifest.write_text(json.dumps(dict(packet, version='2.1')))
+        self.assert_refused_alone('SDK manifest is invalid')
 
     def test_missing_sdk_is_refused(self):
         self.env['CLAUDE_MODS_SDK_ROOT'] = str(self.root / 'missing')
@@ -185,9 +229,10 @@ class SdkLandingTest(unittest.TestCase):
     def assert_landed(self, result, why):
         self.assertEqual(result.returncode, 0, why + '\n' + result.stderr)
         proof = json.loads(self.receipt.read_text())['sdk']['track']
-        self.assertEqual(proof, {'version': VERSION,
+        self.assertEqual(proof, {'version': VERSION, 'engine_version': VERSION,
                                  'manifest_sha256': hashlib.sha256(self.manifest.read_bytes()).hexdigest()})
         self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), self.target)
+        self.assertEqual(self.warnings(result), [])
 
     def assert_refused_alone(self, message):
         """Like assert_refused, but reads only the logs of this landing."""
@@ -701,7 +746,7 @@ class SdkLandingTest(unittest.TestCase):
 
     def test_c4_default_path_checks_the_engine_first(self):
         self.env.pop('CLAUDE_MODS_SDK_ROOT')
-        self.env['FIXTURE_ENGINE_VERSION'] = '2.1.305'
+        self.env['FIXTURE_ENGINE_VERSION'] = '2.1.303'
         self.assertFalse(os.path.lexists(self.default_root))
         self.assert_refused_alone('SDK version mismatch')
         logs = '\n'.join(path.read_text() for path in self.state.glob('claude-mods-land-logs.*/track-sdk.log'))

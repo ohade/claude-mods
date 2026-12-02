@@ -201,6 +201,8 @@ for mod in "$temporary_tree"/*; do
         has_failed=true
         continue
       fi
+      # grep exits 1 when the check logged no warning; any other failure still stops the landing.
+      grep '^land: warning: ' "$log_dir/$name-sdk.log" >&2 || [ $? -eq 1 ]
     fi
     if [ "$dependencies_ok" = true ]; then
       if ! run_check "$name-typecheck" "$mod" npm run --if-present typecheck; then has_failed=true; fi
