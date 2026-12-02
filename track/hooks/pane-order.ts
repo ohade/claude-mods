@@ -37,9 +37,10 @@ export const reorderVisibleSteps = (steps: Step[], ids: unknown): Step[] | undef
 // only labels mentioned in this prompt, from the same rows the pane renders.
 export const paneReferenceContext = (text: string, ledger: Pick<Ledger, 'steps' | 'questions'>): string | undefined => {
   const mentioned = new Set<string>()
-  // S<n>.<k> is one reference, so S7.2 never also names S7.
-  for (const match of text.matchAll(/\b(?:S[1-9]\d{0,2}(?:\.[1-9]\d{0,2})?|Q[1-9]\d{0,2})\b/g)) {
-    mentioned.add(match[0])
+  // S<n>.<k> is one reference, so S7.2 never also names S7. Ohad types labels in lower case
+  // too ("s17", 2026-12-02); s17 and S17 name the same row.
+  for (const match of text.matchAll(/\b(?:S[1-9]\d{0,2}(?:\.[1-9]\d{0,2})?|Q[1-9]\d{0,2})\b/gi)) {
+    mentioned.add(match[0].toUpperCase())
     if (mentioned.size === 64) break
   }
   if (mentioned.size === 0) return undefined

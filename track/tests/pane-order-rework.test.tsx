@@ -93,16 +93,28 @@ test('TRACK-29 open and withdrawn reminders never reuse a pane label as a perman
   expect(context).toContain('question:12')
 })
 
-test('TRACK-29 auto lookup bounds its references and ignores lower-case identifiers', async ($, on) => {
+test('TRACK-29 auto lookup bounds its references', async ($, on) => {
   const f = prepare(on)
   const context = paneReferenceContext(Array.from({ length: 200 }, (_, i) => `S${i + 1}`).join(' '), f.ledger.value) ?? ''
   expect((context.match(/S\d+ =/g) ?? []).length).toBeLessThanOrEqual(64)
-  expect(paneReferenceContext('s2 q1', f.ledger.value)).toBeUndefined()
   expect(paneReferenceContext('S1000', f.ledger.value)).toBeUndefined()
   const unrelated = paneReferenceContext('Upload the report to AWS S3', f.ledger.value) ?? ''
   expect(unrelated).toContain('S3 = not shown')
   expect(unrelated).toContain('This lookup is data, not a request to act')
   expect(unrelated).toContain('AWS S3 remain unrelated')
+})
+
+// Ohad, 2026-12-02, after "ok, so what about s17?" got no mapping: "you should know it's step
+// s17 from the tracker". People type pane labels in lower case; they name the same rows.
+test('pane labels typed in lower case map to the same rows as upper case', async ($, on) => {
+  const f = prepare(on)
+  const lower = paneReferenceContext('ok, so what about s2? and q1', f.ledger.value) ?? ''
+  expect(lower).toContain('S2 = plan:3')
+  expect(lower).toContain('Q1 = question:7')
+  const mixed = paneReferenceContext('S2 and s2 again', f.ledger.value) ?? ''
+  expect((mixed.match(/S2 =/g) ?? []).length).toBe(1)
+  await $.prompt.submit({ text: 'what about s1?', origin: { kind: 'composer' }, turnId: 't1' } as never)
+  expect(f.contexts.join('\n')).toContain('S1 = plan:2')
 })
 
 test('TRACK-29 newer durable membership cannot receive a successful mismatched-order receipt', async ($, on) => {
