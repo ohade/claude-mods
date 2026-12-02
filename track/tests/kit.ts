@@ -79,6 +79,8 @@ export type WriterLockOptions = {
   // 'hold' waits for this before answering; a client that closes the stream ends the wait.
   ackHold?: Promise<void>
   grantFault?: (mode: string) => GrantFault | undefined
+  // The helper answers this mode only after the wait ends, as when another session holds store.lock.
+  grantWait?: (mode: string) => Promise<void> | undefined
   refuseRequest?: (path: string) => string | undefined
   onRequest?: (request: { path: string; text: string; grant?: LockGrant }) => void
 }
@@ -171,6 +173,11 @@ export const writerLocks = (on: On, options: WriterLockOptions = {}) => {
       grants.push(grant)
     }
     try {
+      const wait = options.grantWait?.(mode)
+      if (wait !== undefined) {
+        const waited = await until(wait, signal, dead)
+        if (waited !== 'done') return { value: { code: null, signal: waited === 'closed' ? 'SIGTERM' : 'SIGKILL' } }
+      }
       const text = JSON.stringify(shape.refusal !== undefined ? { ok: false, reason: shape.refusal } : receipt(e, mode, token, shape.state, grant))
       timeline.push(grant === undefined ? `receipt:${mode}` : `grant:${grant.id}`)
       if (shape.split) {
