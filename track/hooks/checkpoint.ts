@@ -13,6 +13,7 @@ export const checkpointValues = (l: Ledger, session: string) => ({
   steps: visibleSteps(l.steps).map(s => ({
     sourceId: s.sourceId ?? `${session}:${s.id}`, subject: s.subject, status: s.status,
     note: s.note ?? null, startedAt: s.startedAt ?? null, endedAt: s.endedAt ?? null,
+    ...(s.group !== undefined && s.groupTitle !== undefined && { group: s.group, groupTitle: s.groupTitle }),
     ...(s.delegated === true && { delegated: true, ...(typeof s.external_owner === 'boolean' && { external_owner: s.external_owner }) }),
     ...(s.resultText !== undefined && { resultText: s.resultText }),
     ...(s.resultTextHash !== undefined && { resultTextHash: s.resultTextHash }),

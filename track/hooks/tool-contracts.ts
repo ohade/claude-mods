@@ -28,7 +28,7 @@ export const toolContracts = (steps: string, stepResult: string, statuses: reado
   },
   track_steps: {
     name: 'track_steps',
-    description: `Register meaningful work from any sender. ${steps} Reuse existing open steps. Without after, plan rows are replaced only when none are unfinished or replace:true is explicit; with after, new work is inserted. TaskCreate tasks appear on their own. Plan approval only adds a reminder.`,
+    description: `Register meaningful work from any sender. ${steps} Reuse existing open steps. Without after, plan rows are replaced only when none are unfinished or replace:true is explicit; with after, new work is inserted. TaskCreate tasks appear on their own. Plan approval only adds a reminder. For several tasks, call it once per task with task set; add later steps to a task with group.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -36,6 +36,8 @@ export const toolContracts = (steps: string, stepResult: string, statuses: reado
         after: { type: 'string', minLength: 1, description: 'Insert after this non-blank step id (plan:2, task:7, ...) and keep the plan, or "last" for after the last plan row; omit for replacement' },
         replace: { type: 'boolean', description: 'Explicitly replace unfinished plan rows instead of preserving them; use after for additions' },
         source_text: { type: 'string', description: 'Optional exact first line of the user message these steps carry out; it registers that request' },
+        task: { type: 'string', description: 'Start a new task: a one-line title (90 characters at most). These steps become its group and append without replacing. Not with group or replace' },
+        group: { type: 'string', description: 'Add these steps to an existing task, by the group id its steps report (g1, g2, ...). Not with task or replace' },
       },
       required: ['steps'],
     },

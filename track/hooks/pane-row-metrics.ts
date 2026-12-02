@@ -1,13 +1,18 @@
 // Row geometry consumes render snapshots; clock formatting stays native.
 import type { Question, Step } from '../types'
 import { hasClock } from './ledger-policy'
-import { buttonWidth, flowRows, HEADER_GAP, QUESTION_CHROME } from './pane-layout'
+import { buttonWidth, clockText, flowRows, HEADER_GAP, QUESTION_CHROME } from './pane-layout'
+import { isTaskRow, TREE_INDENT } from './pane-step-tree'
+import type { TreeRow, TaskRow } from './pane-step-tree'
 import { wrappedLines } from './terminal-text'
 
 type RowInput = {
   width: number; bodyRows: number; compact: boolean; rowIndent: number
   clearWidths: number[]; hints: readonly { text: string }[]; hasQuestions: boolean; hasSteps: boolean
-  allLabel: string; doneLabel: string; questions: Question[]; steps: Step[]
+  allLabel: string; doneLabel: string; questions: Question[]
+  // The rows of the steps region: steps, and a header before each task's steps. The number column
+  // is as wide as the longest label, `stepLabelLength` (that of `S<steps>` when absent).
+  steps: TreeRow[]; stepLabelLength?: number
   opened: Readonly<Record<string, 'q' | 'a' | 'r' | undefined>>; resultReveals: ReadonlyMap<string, string>
   qEmpty: string; sEmpty: string; questionLabel: (id: number | string) => string; clockOf: (s: Step) => string
 }
@@ -30,7 +35,7 @@ export const paneRowMetrics = (input: RowInput) => {
   const sButtons = hasSteps ? clearWidths : []
   // The number column keeps room for two digits so rows stay aligned as a list grows past nine.
   const qLabelWidth = Math.max(3, ...questions.map(q => questionLabel(q.id).length))
-  const sLabelWidth = Math.max(3, `S${steps.length}`.length)
+  const sLabelWidth = Math.max(3, input.stepLabelLength ?? `S${steps.length}`.length)
   // A narrow pane draws the number on the controls line instead, so the text keeps its width.
   const qWidth = Math.max(1, width - rowIndent - 2 - (compact ? 0 : labelColumn(qLabelWidth) + QUESTION_CHROME))
   // Status owns two cells, including the paused/hourglass glyphs, then a gap, then the number column.
@@ -48,17 +53,23 @@ export const paneRowMetrics = (input: RowInput) => {
     const extra = revealedText(q)
     return qHeadLines(q) + qControlsRows + (extra === undefined ? 0 : wrappedLines(extra, qTextWidth(q)))
   })
-  const stepControlsRows = (_s: Step) => compact ? 1 : 0
-  const fullStepWidth = (s: Step) => Math.max(1, sWidth - (compact || !hasClock(s) ? 0 : clockOf(s).length + 1))
-  const fullSubjectWidth = (s: Step) => Math.max(1, fullStepWidth(s) - (!compact && s.status === 'completed' ? 7 : 0))
-  const stepWidth = (s: Step) => fullStepWidth(s)
-  const stepSubjectWidth = (s: Step) => fullSubjectWidth(s)
-  const sHeadLines = (s: Step) => Math.min(ROW_LINES, wrappedLines(s.subject, stepSubjectWidth(s)))
+  const stepControlsRows = (_s: TreeRow) => compact ? 1 : 0
+  // A task header shows its done/total after the title and its toggle where a completed step has [ R ]; a
+  // task's steps sit TREE_INDENT further in.
+  const headerAside = (t: TaskRow) => compact ? 0 : `${t.done}/${t.total}`.length + 1 + (t.spanMs === undefined ? 0 : clockText(t.spanMs).length + 1)
+  const fullStepWidth = (s: TreeRow) => isTaskRow(s)
+    ? Math.max(1, sWidth - headerAside(s))
+    : Math.max(1, sWidth - (compact || !hasClock(s) ? 0 : clockOf(s).length + 1) - (s.group === undefined ? 0 : TREE_INDENT))
+  const fullSubjectWidth = (s: TreeRow) => Math.max(1, fullStepWidth(s) - (!compact && (isTaskRow(s) || s.status === 'completed') ? 7 : 0))
+  const stepWidth = (s: TreeRow) => fullStepWidth(s)
+  const stepSubjectWidth = (s: TreeRow) => fullSubjectWidth(s)
+  const sHeadLines = (s: TreeRow) => Math.min(ROW_LINES, wrappedLines(isTaskRow(s) ? s.title : s.subject, stepSubjectWidth(s)))
   const sLines = steps.map(s => sHeadLines(s) + stepControlsRows(s) +
-    (resultReveals.has(s.id) ? wrappedLines(resultReveals.get(s.id)!, stepSubjectWidth(s)) : 0))
+    (!isTaskRow(s) && resultReveals.has(s.id) ? wrappedLines(resultReveals.get(s.id)!, stepSubjectWidth(s)) : 0))
   const needQ = questions.length > 0 ? qLines.reduce((a, b) => a + b, 0) : wrappedLines(qEmpty, width)
   const needS = steps.length > 0 ? sLines.reduce((a, b) => a + b, 0) : wrappedLines(sEmpty, width)
-  const atWork = steps.findIndex(s => s.status !== 'completed')
+  // The first unfinished step; a folded unfinished task has no step row, so its header stands for it.
+  const atWork = steps.findIndex(s => s.status !== 'completed' && (!isTaskRow(s) || s.folded))
   const revealOpen = questions.some(q => revealedText(q) !== undefined)
   return { qLabelWidth, sLabelWidth, roomy, titleRows, bottomRows, qButtons, sButtons, qWidth, sWidth, qControlsRows, qLines, sLines, needQ, needS, atWork, revealOpen, stepControlsRows, stepWidth, stepSubjectWidth, qTextWidth }
 }

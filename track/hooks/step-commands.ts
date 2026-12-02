@@ -22,6 +22,37 @@ export const replacePlan = (ledger: Ledger, rows: Step[], replace: boolean, sess
   return { ledger: { ...ledger, session_id: ledger.session_id ?? session, steps: capSteps([...ledger.steps.filter(s => s.source !== 'plan'), ...rows]) }, unfinished }
 }
 
+// A task is the group of steps one track_steps call registers together: an id g<n> and a title.
+export type TaskGroup = { id: string; title: string }
+
+const groupNumber = (id: string | undefined): number => Number(/^g([1-9]\d{0,5})(?![\s\S])/.exec(id ?? '')?.[1] ?? 0)
+
+const knownGroups = (steps: Step[]): string[] => [...new Set(steps.flatMap(s => s.group === undefined ? [] : [s.group]))]
+
+// Why task or group cannot be honoured, or undefined. Refused before anything is written; `steps` is
+// every stored row, cleared ones included, because a cleared task's id is still taken. `task` is the
+// title's first line, or blank when the call gave something that is not a title.
+export const taskArgsRefusal = (values: { task?: string; group?: unknown; replace?: unknown }, steps: Step[]): string | undefined => {
+  const { task, group, replace } = values
+  if (task === undefined && group === undefined) return undefined
+  if (task !== undefined && group !== undefined) return 'track_steps: pass task to start a new task or group to join an existing one, not both; nothing changed.'
+  if (replace === true) return 'track_steps: replace:true cannot be combined with task or group; nothing changed. Use task to add a new task beside unfinished steps.'
+  if (task === '') return 'track_steps: task must be a non-blank one-line title; nothing changed.'
+  const known = knownGroups(steps)
+  if (group !== undefined && (typeof group !== 'string' || !known.includes(group))) return `track_steps: no group ${String(group)}. Known groups: ${known.join(', ') || 'none'}. Nothing changed; pass task to start a new task.`
+  return undefined
+}
+
+// The task a call adds to and where its steps go, resolved against the rows being written so two calls
+// in flight never share an id. A new task takes the number above every stored one and appends like
+// after:last; a named group goes right after its last stored member. An explicit `after` always wins.
+export const taskPlacement = (steps: Step[], values: { task?: string; group?: string; after?: string }): { target: TaskGroup; after: string } => {
+  const { task, group, after } = values
+  if (task !== undefined) return { target: { id: `g${1 + Math.max(0, ...steps.map(s => groupNumber(s.group)))}`, title: task }, after: after ?? 'last' }
+  const members = steps.filter(s => s.group === group)
+  return { target: { id: group!, title: members.find(s => s.groupTitle !== undefined)?.groupTitle ?? group! }, after: after ?? members.at(-1)?.id ?? 'last' }
+}
+
 type Result = { resultText: string; resultTextHash: string; resultAt: number; resultRequestId?: string; resultTurnId?: string }
 
 export const delegationError = (values: { delegated?: unknown; external_owner?: unknown }): string | undefined => {

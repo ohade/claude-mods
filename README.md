@@ -216,6 +216,15 @@ running turn. Doorbells and informational notifications alone need no row. Track
   instruction suppresses this fallback. A legacy boolean delivery flag is insufficient.
   Requests found in read content count as work even when they need one command. Claude reuses
   an open step for that same work. This is a generic instruction, not transport parsing.
+- **Tasks.** `track_steps({ steps, task })` registers the steps as one named task; `group` adds
+  later steps to an existing task by its id (`g1`, `g2`, ...; the call's result names it).
+  The pane draws each task as a header (status, title, done/total) with its steps indented
+  beneath it. A task is numbered like a step (`S7`) and its steps `S7.1`, `S7.2`, ... in ledger
+  order; `lookup_rows` and the prompt's S-reference lookup use the same labels (`S7` names the task
+  and `mark_step` still takes step ids). A task whose steps are all completed folds to its
+  header, and the `▸`/`▾` toggle opens or folds any task for the session. Folding is display only
+  and is not saved, and numbers do not change when a task folds; steps without a task look and
+  behave as before.
 - **Handoffs.** A handoff that clears the session and seeds a fresh one leaves the pane empty.
   `restore_tracker({ from_session })` copies the previous session's steps back, in order, with
   their ids and statuses, and its questions not cleared, with new ids after this session's own.

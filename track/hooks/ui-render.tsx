@@ -16,7 +16,9 @@ import { lookupPaneRows, visibleQuestions } from './pane-order'
 import { answerBlocks, answerBlockKey } from './answer-blocks'
 import { hideAnsweredQuestions } from './question-commands'
 import { hideCompletedSteps } from './clear-commands'
-import { stepView } from './pane-step-view'
+import { stepView, taskView } from './pane-step-view'
+import { foldKey, isTaskRow, rowLabels, stepTreeRows, TREE_INDENT } from './pane-step-tree'
+import type { TaskRow } from './pane-step-tree'
 import { questionView } from './pane-question-view'
 import type { QuestionRow } from './pane-question-view'
 import { restoreKey } from './restore-records'
@@ -34,6 +36,8 @@ const pane = atom({ plugin: 'track', key: 'pane' } as const, { isOpen: false, hi
 const flash = atom({ plugin: 'track', key: 'flash' } as const, 0)
 const activity = atom({ plugin: 'track', key: 'activity' } as const, IDLE)
 const reveal = atom({ plugin: 'track', key: 'reveal' } as const, {} as Record<string, 'q' | 'a' | 'r' | undefined>)
+// The person's fold choice for a task header, by foldKey (group id and title); absent follows the default. Only here: nothing else reads it.
+const folds = atom({ plugin: 'track', key: 'folds' } as const, {} as Record<string, boolean | undefined>)
 // Rows unfolded to their whole text, keyed q:<id> and s:<sourceId or id>; every row starts folded.
 const pulse = atom({ plugin: 'track', key: 'pulse' } as const, 0)
 const tick = atom({ plugin: 'track', key: 'tick' } as const, 0)
@@ -240,9 +244,8 @@ export async function toolUseRender($: Parameters<ToolUseRenderHook>[0], e: Para
     const id = String(input.id ?? '?')
     const l = await read($, ledger)
     const shown = visibleSteps(l.steps)
-    const at = shown.findIndex(s => s.id === id)
-    const step = shown[at]
-    const name = step === undefined ? id : `S${at + 1}. ${truncate(step.subject, 60)}`
+    const step = shown.find(s => s.id === id)
+    const name = step === undefined ? id : `${rowLabels(shown).of(step)}. ${truncate(step.subject, 60)}`
     const proposed = e.props.isRunning || e.props.isErrored || e.props.isInterrupted ||
       (typeof e.props.output !== 'string' && !l.steps.some(row => row.id === id))
     const label = `${proposed ? '◻' : glyph} ${name} ${status.replace('_', ' ')}${proposed ? ' (requested)' : ''}`
@@ -396,6 +399,7 @@ export async function paneRender($: Parameters<PaneRenderHook>[0], e: Parameters
   // The tick is read so each one redraws the pane; the time itself is the clock's.
   await read($, tick)
   const opened = await read($, reveal)
+  const foldChoices = await read($, folds)
   const clockRuns = runningClocks(l).length > 0
   if (ticking.timer === undefined && clockRuns) {
     startTick($)
@@ -429,8 +433,8 @@ export async function paneRender($: Parameters<PaneRenderHook>[0], e: Parameters
     if (opening) await update($, scrollAt, cur => ({ ...cur, questions: index }))
   }
   const qDone = questions.filter(q => q.status === 'answered').length
-  const steps = visibleSteps(l.steps)
-  const currentSteps = new Map(steps.map(step => [step.id, step]))
+  const shownSteps = visibleSteps(l.steps)
+  const currentSteps = new Map(shownSteps.map(step => [step.id, step]))
   const stepResults = new Map((acknowledgedLedger(l, saved)?.steps ?? [])
     .filter(step => {
       const current = currentSteps.get(step.id)
@@ -438,7 +442,7 @@ export async function paneRender($: Parameters<PaneRenderHook>[0], e: Parameters
         step.resultText !== undefined && sameResultOwner(current, step)
     }).map(step => [step.id, step]))
   const resultReveals = new Map<string, string>()
-  for (const current of steps) {
+  for (const current of shownSteps) {
     const step = stepResults.get(current.id)
     if (current.status !== 'completed' || step === undefined || step.resultRequestId !== undefined || step.resultText === undefined || opened[`step-result:${step.id}`] !== 'r') continue
     const truncated = step.resultText.length === RESULT_CHARS && step.resultTextHash !== undefined && await checksumOf(step.resultText) !== step.resultTextHash
@@ -454,7 +458,7 @@ export async function paneRender($: Parameters<PaneRenderHook>[0], e: Parameters
     })
     if (opening) await update($, scrollAt, cur => ({ ...cur, steps: index }))
   }
-  const sDone = steps.filter(s => s.status === 'completed').length
+  const sDone = shownSteps.filter(s => s.status === 'completed').length
   const clearAnsweredQuestions = () => pressOwned($, async token => {
     await updateLedger($, cur => {
       assertOwner(token, cur)
@@ -503,7 +507,7 @@ export async function paneRender($: Parameters<PaneRenderHook>[0], e: Parameters
 
   const { work, openRows } = paneBanner({
     l, now, phase, isUnsaved, unsavedReason, pendingCause: isUnsaved ? pendingCauseOf(unsavedReason) : undefined,
-    width, questions, steps, questionLabel,
+    width, questions, steps: shownSteps, questionLabel,
   })
   const countLabel = (done: number, total: number) => {
     const full = ring(done, total)
@@ -511,16 +515,21 @@ export async function paneRender($: Parameters<PaneRenderHook>[0], e: Parameters
     return compact && total > 0 ? `${full.split(' ')[0]} ${done}/${total}` : full
   }
   const qRing = countLabel(qDone, questions.length)
-  const sRing = countLabel(sDone, steps.length)
+  const sRing = countLabel(sDone, shownSteps.length)
   const qEmpty = l.questions.length === 0 ? NONE_YET : ALL_CLEARED
   const sEmpty = l.steps.length === 0 ? NONE_YET : ALL_CLEARED
 
   // The layout: the title, the two headers, the separator, the bottom bar and the banner take
   // fixed rows, a header or the bar as many as its items wrap onto; the two regions share the
   // room left, measured in wrapped lines.
+  // The region's rows: a header before each task's steps, a folded task's steps left out. Labels come
+  // from the visible steps whatever is folded, so they match lookup_rows.
+  const steps = stepTreeRows(shownSteps, foldChoices)
+  const labels = rowLabels(shownSteps)
+  const toggleTask = (task: TaskRow, folded: boolean) => update($, folds, cur => ({ ...cur, [foldKey(task.group, task.title)]: folded }))
   const metrics = paneRowMetrics({
     width, bodyRows, compact, rowIndent, clearWidths, hints, hasQuestions: l.questions.length > 0, hasSteps: l.steps.length > 0,
-    allLabel, doneLabel, questions, steps, opened, resultReveals, qEmpty, sEmpty, questionLabel, clockOf,
+    allLabel, doneLabel, questions, steps, stepLabelLength: labels.longest, opened, resultReveals, qEmpty, sEmpty, questionLabel, clockOf,
   })
   const { qLabelWidth, sLabelWidth, roomy, titleRows, qControlsRows, stepControlsRows, stepWidth, stepSubjectWidth, qTextWidth } = metrics
   const fitted = paneViewport({ metrics, width, bodyRows, qRing, sRing, at, openRows, questionCount: questions.length, stepCount: steps.length })
@@ -601,6 +610,14 @@ export async function paneRender($: Parameters<PaneRenderHook>[0], e: Parameters
   const stepHeaderControls = l.steps.length > 0 && clearButtons('')
   const stepRows = steps.slice(sStart, sEnd).map((s, shownAt) => {
         const index = sStart + shownAt
+        if (isTaskRow(s)) {
+          return taskView({ Box, Button, Text }, {
+            task: s, work, phase, compact, rowIndent, label: labelCell(labels.of(s), sLabelWidth),
+            width: stepWidth(s), subjectWidth: stepSubjectWidth(s), titleShown: fitLines(s.title, stepSubjectWidth(s), Math.min(ROW_LINES, Math.max(1, sRows - stepControlsRows(s)))),
+            clockLabel: s.spanMs === undefined ? undefined : clockText(s.spanMs),
+            onToggle: toggleTask,
+          })
+        }
         const lifecycle = s.status === 'paused' && s.note !== undefined && isLifecycleNote(s.note) ? s.note : undefined
         const resultRaw = resultReveals.get(s.id)
         const headShown = fitLines(s.subject, stepSubjectWidth(s), Math.min(ROW_LINES, Math.max(1, sRows - stepControlsRows(s) - (resultRaw === undefined ? 0 : 1))))
@@ -608,7 +625,7 @@ export async function paneRender($: Parameters<PaneRenderHook>[0], e: Parameters
         // The follow-up note stays here: the pure view's source check reserves the word for state writes.
         const follow = s.followUp === true && <Text key={`s-follow-${s.id}`}>update status</Text>
         return stepView({ Box, Button, Text }, {
-          step: s, index, label: labelCell(`S${index + 1}`, sLabelWidth), lifecycle, phase, work, compact, rowIndent,
+          step: s, index, label: labelCell(labels.of(s), sLabelWidth), lifecycle, phase, work, compact, rowIndent: rowIndent + (s.group === undefined ? 0 : TREE_INDENT),
           result: stepResults.get(s.id), headShown, resultShown,
           width: stepWidth(s), subjectWidth: stepSubjectWidth(s),
           clockLabel: hasClock(s) ? clockOf(s) : undefined,
@@ -618,5 +635,5 @@ export async function paneRender($: Parameters<PaneRenderHook>[0], e: Parameters
         })
       })
   const bottomControls = clearButtons('-bottom')
-  return paneRootView({ Box, Button, Text }, { width, bodyRows, roomy, titleLabel, titleSide, qDone, qTotal: questions.length, qRing, qHidden, qRows, qEmpty, sDone, sTotal: steps.length, sRing, sHidden, sRows, sEmpty, questionClear, answeredClear, stepHeaderControls, bottomControls, questionRows, stepRows, hints, bannerRows })
+  return paneRootView({ Box, Button, Text }, { width, bodyRows, roomy, titleLabel, titleSide, qDone, qTotal: questions.length, qRing, qHidden, qRows, qEmpty, sDone, sTotal: shownSteps.length, sRing, sHidden, sRows, sEmpty, questionClear, answeredClear, stepHeaderControls, bottomControls, questionRows, stepRows, hints, bannerRows })
 }
