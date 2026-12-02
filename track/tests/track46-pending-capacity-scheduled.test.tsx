@@ -6,6 +6,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import { EMPTY, SESSION, atomStore, blobPool, pluginStore } from './kit'
 import type { Engine, On } from './kit'
 import type { Ledger, Pending } from '../types'
+// Fifty prompts in sequence take 3-5 s on a loaded machine, past the runner's 5 s default.
+const SLOW = { timeoutMs: 30000 }
 
 const USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 const LATE = 'Fix the build.'
@@ -37,7 +39,7 @@ const waiting = async ($: Engine, clock: { settle: () => Promise<void> }) => {
 }
 
 for (const covered of [true, false]) {
-  test(`C2 a row whose classifier is only scheduled keeps its slot (${covered ? 'steps-covered' : 'uncovered'})`, async ($, on) => {
+  test(`C2 a row whose classifier is only scheduled keeps its slot (${covered ? 'steps-covered' : 'uncovered'})`, SLOW, async ($, on) => {
     const f = prepare(on)
     await waiting($, f.clock)
     // Input 50: its classifier timer is scheduled, not yet run.
