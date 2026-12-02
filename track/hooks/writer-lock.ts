@@ -7,6 +7,9 @@ export type WriteGrant = { config: string; token: string; id: string; nonce: str
 export type WriteContext = { stream: LockStream; grant: WriteGrant; phase: 'open' | 'sealed'; tainted: boolean }
 
 export const closeLock = async (stream: LockStream): Promise<void> => { await stream.return({ code: null, signal: 'SIGTERM' }) }
+// A write grant waits up to STORE_WAIT_SECONDS (15 s, write_transactions.py) for other
+// sessions' saves; the receipt deadline allows 2 s more for helper start-up.
+const RECEIPT_MS = { lease: 4000, write: 17000, guard: 1000 } as const
 export const guardStates = new WeakMap<LockStream, 'live' | 'closed'>()
 export const writeGrants = new WeakMap<LockStream, WriteGrant>()
 export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 'guard', session: string): Promise<LockStream> {
@@ -34,7 +37,7 @@ export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 
       }
     })()
     const expired = new Promise<never>((_, reject) => {
-      deadline = $.clock.after(mode === 'guard' ? 1000 : 4000, () => reject(new Error('writer lock receipt timed out')))
+      deadline = $.clock.after(RECEIPT_MS[mode], () => reject(new Error('writer lock receipt timed out')))
     })
     const receipt = await Promise.race([reading, expired])
     if (receipt?.ok !== true || receipt.protocol !== 2 || receipt.token !== writer.token || receipt.mode !== mode) throw new Error(receipt?.reason ?? 'writer lock receipt is incompatible')

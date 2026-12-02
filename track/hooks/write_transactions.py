@@ -19,6 +19,13 @@ import time
 import uuid
 
 
+# Every session saves under the one global store.lock, about 0.6 s per save.
+# A burst of saves from many live sessions outlasted the old 3 s wait, and the
+# Track tool call returned "unsaved". writer-lock.ts waits 2 s longer for the
+# grant. history.py keeps the 3 s default: its process timeout is 8 s.
+STORE_WAIT_SECONDS = 15
+
+
 class TransactionError(RuntimeError):
     """A controlled refusal, safe to send over the helper protocol."""
 
@@ -225,8 +232,8 @@ def retain_lock(parent, disconnected):
             break
 
 
-def acquire_lock(descriptor, busy_reason, parent, disconnected):
-    deadline = time.monotonic() + 3
+def acquire_lock(descriptor, busy_reason, parent, disconnected, seconds=3):
+    deadline = time.monotonic() + seconds
     while True:
         if not owner_connected(parent, disconnected):
             raise TransactionError("lock owner is no longer connected")
@@ -454,7 +461,8 @@ def run_write(locks, transactions, session_name, session_file, session, token,
         owner["unknown"] = True
         owner["reason"] = "parent_changed"
     with open_leaf(locks, "store.lock", writable=True, create=True) as store:
-        acquire_lock(store, "store writer is busy", parent, disconnected)
+        acquire_lock(store, "store writer is busy", parent, disconnected,
+                     seconds=STORE_WAIT_SECONDS)
         revalidate_leaf(locks, "store.lock", store)
         require_lease(locks, session_name, session_file, token)
         transaction, data, original = create_transaction(
