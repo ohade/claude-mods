@@ -13,7 +13,7 @@ import { saveLegacy } from './legacy-save-flow'
 import { readHistoryView } from './history-view'
 import type { HistoryView } from './history-view'
 import { readBundle, writeBundle } from './export-bundle'
-import { cleanupRecords, clearOwnedClocks, isInlineV1Body, recoverCleanup, ensureCapacity as checkCapacity, writeVerified as writeRetentionValue } from './retention'
+import { WORK_MS, cleanupRecords, clearOwnedClocks, isInlineV1Body, recoverCleanup, ensureCapacity as checkCapacity, writeVerified as writeRetentionValue } from './retention'
 import type { Compaction, Guard, RetentionStore } from './retention'
 import { indexedStore } from './size-index'
 import { assertLedgerOwner, identifyLedger, reconcileLedger } from './reconcile'
@@ -414,8 +414,14 @@ export async function adoptAfterConflict($: EngineInterface, context: WriteConte
   return key
 }
 
+// The WORK_MS cleanup budget runs on the engine clock, as the writer lock deadlines do.
 export async function cleanupOwned($: EngineInterface, context: WriteContext, id: string): Promise<void> {
-  await transactionOperation(context, () => cleanupRecords(retentionStore($, context), id, probeGuard($, context), { compact: compactBody($, context) }))
+  let isBudgetSpent = false
+  const budget = $.clock.after(WORK_MS, () => { isBudgetSpent = true })
+  try {
+    await transactionOperation(context, () => cleanupRecords(retentionStore($, context), id, probeGuard($, context),
+      { compact: compactBody($, context), canStart: () => !isBudgetSpent }))
+  } finally { budget.cancel() }
 }
 
 // A save acknowledges body, durable head and index only after exact read-back.

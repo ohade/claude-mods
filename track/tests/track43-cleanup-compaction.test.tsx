@@ -23,14 +23,20 @@ const sha256 = async (text: string) =>
 const rawBytes = (key: string, value: unknown) => utf8(JSON.stringify({ [key]: value })) + 1
 
 type Locks = ReturnType<typeof pluginStore>['locks']
-type Options = { records?: Record<string, unknown>; guardStates?: Record<string, 'live' | 'closed'> }
+// slowReadMs: each store read also spends this much wall time, as on a heavily loaded machine.
+type Options = { records?: Record<string, unknown>; guardStates?: Record<string, 'live' | 'closed'>; slowReadMs?: number }
+const spendWallTime = (ms: number) => {
+  const end = performance.now() + ms
+  while (performance.now() < end) { /* busy: the event loop is as slow as the machine */ }
+}
 
 const fixture = (on: On, options: Options = {}) => {
   const clock = mock.clock(on)
   const files = new Map<string, string>()
   const ledger = atomStore<Record<string, unknown>>(on, 'ledger', EMPTY)
   atomStore(on, 'turn', { currentId: 't1', gatedTurnId: null, eventOrder: 0 })
-  const store = pluginStore(on, JSON.parse(JSON.stringify(options.records ?? {})) as Record<string, unknown>, undefined, { guardStates: options.guardStates })
+  const store = pluginStore(on, JSON.parse(JSON.stringify(options.records ?? {})) as Record<string, unknown>, undefined, { guardStates: options.guardStates,
+    ...(options.slowReadMs !== undefined && { beforeGet: () => spendWallTime(options.slowReadMs!) }) })
   on('fs.read', { path: /\/state\/track\/blobs\/[0-9a-f]{64}\.json$/ }, (_, e, next) => {
     store.locks.timeline.push(`read:${e.path}`)
     return next(e)
@@ -222,6 +228,15 @@ test('TRACK-43 N4 a CLOSED session saved at least 7 days ago is expired during a
   expect(f.pool.publishes).toBe(1)
   expect(completion(f.locks, ownerOf(f.locks, `set:s:${SESSION}`)!)).toEqual(COMPLETED)
   expect(orderViolations(f.locks.timeline)).toEqual([])
+})
+
+test('TRACK-43 N4 slow machine: the CLOSED session is still expired when every store read takes 15 ms', async ($, on) => {
+  const closed = await sessionOf(FOREIGN, Date.now() - 8 * DAY)
+  const records = { ...seed(FOREIGN, closed), [`r:${FOREIGN}:old`]: { v: 1, session_id: FOREIGN, value: 'archive' } }
+  const f = fixture(on, { records, guardStates: { [FOREIGN]: 'closed' }, slowReadMs: 15 })
+  const result = await drive(f, checkpoint($))
+  expect(result.ok).toBe(true)
+  expect([...f.store.held.keys()].filter(key => key.includes(FOREIGN))).toEqual([])
 })
 
 test('TRACK-43 N5 a CLOSED recent imported v:1 session stays inline with no foreign publication; an old savedAt alone does not expire an import', async ($, on) => {
