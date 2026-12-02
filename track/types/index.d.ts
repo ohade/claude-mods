@@ -85,6 +85,10 @@ export type Step = {
   taskId?: string
   createdRequestId?: string
   sourceId?: string
+  // The task this step belongs to: its id (g1, g2, ...) and one-line title, set together. The pane
+  // draws a task as a header over its steps; a new task takes a number above every stored one.
+  group?: string
+  groupTitle?: string
   note?: string
   // Explicit work ownership, independent of whether agents run through Agent or a shell.
   delegated?: true
@@ -216,6 +220,7 @@ declare module 'claude-code' {
     }
     mcp__track__track_steps: {
       steps: string[]; after?: string; replace?: boolean; source_text?: string
+      task?: string; group?: string
     }
     mcp__track__restore_tracker: {
       from_session: string; replace?: boolean; expected_checkpoint?: Record<string, unknown>
@@ -256,6 +261,9 @@ declare module 'claude-code' {
       historyPending: { session_id: string; request_id: string; expect: { absent: true } | { seq: number; root_sha256: string } } | null
       // A restored row's saved text drawn in the pane, by question id: its question or answer side.
       reveal: Record<string, 'q' | 'a' | 'r' | undefined>
+      // The person's fold choice for a task header, by foldKey (group id and title): true folds it, false opens it,
+      // absent follows the default (folded once every step is completed). Never saved.
+      folds: Record<string, boolean | undefined>
       // When the steps' "clear all" was pressed with unfinished steps, waiting for a second press;
       // null when not armed. Never saved.
       clearArm: number | null

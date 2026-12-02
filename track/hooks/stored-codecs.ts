@@ -80,6 +80,12 @@ const savedRestore = (row: unknown): Restore | undefined => {
     questions: r.questions.map(savedQuestion).filter(isDefined).slice(-MAX_QUESTIONS), ...(r.display === 'user' && { display: 'user' as const }) }
 }
 
+// A step's task: both fields or neither. An id that is not g<n>, or a blank title, drops the pair.
+const savedGroup = (r: Record<string, unknown>): Pick<Step, 'group' | 'groupTitle'> => {
+  const groupTitle = typeof r.groupTitle === 'string' ? headOf(r.groupTitle) : ''
+  return typeof r.group === 'string' && /^g[1-9]\d{0,5}$/.test(r.group) && groupTitle !== '' ? { group: r.group, groupTitle } : {}
+}
+
 // A saved step as a fresh Step, or undefined when the row is not one: restore_tracker reads rows
 // another session saved, and copies only the fields a step has.
 export const savedStep = (row: unknown): Step | undefined => {
@@ -105,6 +111,7 @@ export const savedStep = (row: unknown): Step | undefined => {
     ...(typeof r.startedAt === 'number' ? { startedAt: r.startedAt } : {}),
     ...(typeof r.endedAt === 'number' ? { endedAt: r.endedAt } : {}),
     ...textField('sourceId', r.sourceId),
+    ...savedGroup(r),
     ...(typeof r.note === 'string' && { note: r.note }),
     ...(r.followUp === true ? { followUp: true as const } : {}),
     ...(status === 'completed' && typeof r.resultText === 'string' && r.resultText.trim() !== '' && {

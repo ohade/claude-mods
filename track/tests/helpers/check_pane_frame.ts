@@ -11,7 +11,11 @@ const owner = resolve(W, 'track/hooks/pane-root-view.tsx')
 const ui = readFileSync(resolve(W, 'track/hooks/ui-render.tsx'), 'utf8')
 // 2026-11-10 (Ohad: no expand control, rows show up to three lines; titles over 90 characters
 // are refused; re-pointing with Codex review): earlier bytes stay proven at 2fff299.
-assertPaneNative(ui, 'd7d533ce8aff2bd2616fc170b6f4e640016ee144549cf93f6b0ae0817e66327f', '9ed415faf544bf13056903af9c6f85ea3b1591035fd55a299aa4a9b446279f1f')
+// 2026-12-02 (Ohad: task tree and folding, /sidekick; re-pointed for refuter review): the steps row-map arrow
+// now draws a task header before its steps and indents them; was 9ed415fa…9f1f.
+// 2026-12-02 (Ohad: task step numbers S7.1, /sidekick; re-pointed for refuter review): the steps row-map arrow
+// takes each row's label from the numbered rows (S<n>, S<n>.<k>) and the header gets its number and width; was e7e76989…1966.
+assertPaneNative(ui, 'd7d533ce8aff2bd2616fc170b6f4e640016ee144549cf93f6b0ae0817e66327f', 'f4b626ee6e7ef8ad7038e7001468bf25dad955e8a7f845ab10dcbfe521d03e4b')
 const source = readFileSync(owner, 'utf8')
 const syntax = ts.createSourceFile('pane-root-view.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 const code = ts.createPrinter({ removeComments: true }).printFile(syntax)
