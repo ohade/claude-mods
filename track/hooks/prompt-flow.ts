@@ -74,6 +74,7 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   try { session = await $.session.id() }
   catch (error) {
     persistence.failure = `rewind session identity unavailable: ${reason(error)}`
+    persistence.heldElsewhere = false
     $.ui.log(`track: ${persistence.failure}`, { to: 'debug' })
     return false
   }

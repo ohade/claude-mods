@@ -80,7 +80,9 @@ export const textOf = (content: ReadonlyArray<{ type: string; text?: unknown }>)
 
 export const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
-export const persistence = { queue: Promise.resolve(), failure: '' }
+// heldElsewhere: the last save failed only because another Claude process holds this session's
+// writer lease, so no save from this process can succeed while that process lives.
+export const persistence = { queue: Promise.resolve(), failure: '', heldElsewhere: false }
 export const savedRevisions = new Map<string, number>()
 export const saveRecoveries = new Map<string, SaveRecovery>()
 export type LockStream = HookStream<ProcessSpawnChunk, ProcessSpawnResult>
