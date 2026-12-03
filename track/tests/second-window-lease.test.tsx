@@ -37,7 +37,8 @@ test('the other window keeps its rows after it exits and this window saves', asy
   expect(await heads(store, pool)).toEqual(['Old question', 'B row'])
   const notice = lines.filter(line => line.includes('open in another Claude window'))
   expect(notice).toHaveLength(1)
-  expect(notice[0]).toContain('Close this window')
+  // Second refuter: the old 'saves nothing from this window' text stopped being true once the other window exits.
+  expect(notice[0]).toContain('Close one of the windows')
 })
 
 test('a lease refused for another reason still blocks the prompt', async ($, on) => {

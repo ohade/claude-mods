@@ -1,19 +1,50 @@
-import type { EngineInterface, Timer } from 'claude-code'
+import { atom, update } from 'claude-code'
+import type { EngineInterface, PluginState, Timer } from 'claude-code'
 import { truncate } from './ledger-text'
-import { configDir, writer, reason, noteEvent } from './track-state'
+import { configDir, writer, reason, noteEvent, savedRevisions } from './track-state'
 import type { LockStream } from './track-state'
 
 export type WriteGrant = { config: string; token: string; id: string; nonce: string }
 export type WriteContext = { stream: LockStream; grant: WriteGrant; phase: 'open' | 'sealed'; tainted: boolean }
 
 export const closeLock = async (stream: LockStream): Promise<void> => { await stream.return({ code: null, signal: 'SIGTERM' }) }
-// A write grant waits up to STORE_WAIT_SECONDS (15 s, write_transactions.py) for other
-// sessions' saves; the receipt deadline allows 2 s more for helper start-up.
-const RECEIPT_MS = { lease: 4000, write: 17000, guard: 1000 } as const
+// A lease waits up to 3 s (acquire_lock, write_transactions.py) for the session lock and a write
+// grant up to STORE_WAIT_SECONDS (15 s) for other sessions' saves; each receipt deadline allows 2 s
+// more for helper start-up, so a held lease arrives as its refusal, not as a timeout.
+const RECEIPT_MS = { lease: 5000, write: 17000, guard: 1000 } as const
 // write_transactions.py (protocol 2) refuses a lease with this reason while another live process
 // holds the session lock past its 3 s wait.
 export const LEASE_HELD_REASON = 'another loaded Track instance owns this session'
 export class LeaseHeldElsewhere extends Error {}
+
+// Atom copies: identical to their declarations elsewhere (tests/helpers/architecture.ts).
+const shared = atom({ plugin: 'track', key: 'shared' } as const, [] as string[])
+const durability = atom({ plugin: 'track', key: 'durability' } as const, { isUnsaved: false, reason: '' } as PluginState['track']['durability'])
+
+// A refused lease means another live process has this session open. It saves rows from turns this
+// transcript lacks, which a rewind check here would judge rewound. The session stays marked for the
+// window's life (engine atoms survive a plugin reload), so no rewind is judged for it again. A
+// pending rewind and the acknowledged baseline are dropped with the first mark: with neither, the
+// next save resumes first and keeps every durable row, including rows that rewind removed here.
+async function markShared($: EngineInterface, session: string): Promise<void> {
+  let isNew = false
+  await update($, shared, sessions => {
+    if (sessions.includes(session)) return sessions
+    isNew = true
+    return [...sessions, session]
+  })
+  if (!isNew) return
+  savedRevisions.delete(session)
+  await update($, durability, current => {
+    const { rewindSession, rewindBaseline, baseline, ...rest } = current
+    return { ...rest,
+      ...(rewindSession !== undefined && rewindSession !== session && { rewindSession }),
+      ...(rewindBaseline !== undefined && rewindBaseline.session_id !== session && { rewindBaseline }),
+      ...(baseline !== undefined && baseline.session_id !== session && { baseline }) }
+  })
+  noteEvent($, 'writer.lease_held_elsewhere')
+  $.ui.toast('track: this session is also open in another Claude window. Track keeps the rows from both windows and stops checking for rewinds here. Close one of the windows.')
+}
 export const guardStates = new WeakMap<LockStream, 'live' | 'closed'>()
 export const writeGrants = new WeakMap<LockStream, WriteGrant>()
 export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 'guard', session: string): Promise<LockStream> {
@@ -146,7 +177,12 @@ export async function ensureWriter($: EngineInterface, session: string): Promise
   writer.lease = null
   writer.session = ''
   if (previous !== null) await closeLock(previous)
-  const lease = await acquireLock($, 'lease', session)
+  let lease: LockStream
+  try { lease = await acquireLock($, 'lease', session) }
+  catch (error) {
+    if (error instanceof LeaseHeldElsewhere) await markShared($, session)
+    throw error
+  }
   writer.lease = lease
   writer.session = session
   // The helper owns the flock for the lifetime of this stream. An exited
