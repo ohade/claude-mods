@@ -3,11 +3,25 @@
 // Stub model replies only; the sequences mirror session 635dbccb (2026-11-16).
 import { expect, mock, test } from 'claude-code/testing'
 import { EMPTY, SESSION, atomStore, pluginStore } from './kit'
-import type { Engine } from './kit'
+import type { Engine, On } from './kit'
 
 const DOORBELL = ': AMQ doorbell run amq drain --include-body then act on it'
 const FLOOR = DOORBELL.slice(0, ': AMQ doorbell'.length)
 const USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+
+// TRACK-46 unit 3 step C: stop-gate.py, the command hook, is the only Stop decider. A case that
+// pinned the module's own block now pins the input rows the module publishes for the hook, and
+// that the module itself returns no block; tests/helpers/test_stop_inputs.py covers the hook's block.
+const gates = new WeakMap<On, { text: string }>()
+const watchGate = (on: On) => {
+  const gate = { text: '{}' }
+  gates.set(on, gate)
+  on('env.set', { name: /^TRACK_GATE_SNAPSHOT$/ }, (_, e) => { gate.text = String(e.value); return { value: {} } })
+}
+const gateReasons = async ($: Engine, on: On) => {
+  expect(((await $.classic.Stop({ stop_hook_active: false } as never)) as { block?: string }).block).toBeUndefined()
+  return (JSON.parse(gates.get(on)?.text ?? '{}') as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
+}
 
 const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean }) => {
   const clock = mock.clock(on)
@@ -22,6 +36,7 @@ const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean }
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('classic.Stop', () => ({}))
+  watchGate(on)
   on('command.list', () => ({ value: [{ name: 'compact', description: 'compact', source: 'builtin' as const }] }))
   const prompts: string[] = []
   on('model.complete', async (_, e) => {
@@ -33,13 +48,16 @@ const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean }
 
 const ask = ($: Engine, text: string) => $.prompt.submit({ text, origin: { kind: 'composer' } } as never)
 const call = ($: Engine, input: Record<string, unknown>) => $.tool.call(input as never) as Promise<{ deny?: string; result?: unknown }>
-const stop = ($: Engine) => $.classic.Stop({ stop_hook_active: false } as never) as Promise<{ block?: string }>
 const registerResend = ($: Engine, source_text: string) =>
   call($, { tool: 'mcp__track__track_question', summary: 'Re-sent question', source_text, tool_use_id: 'toolu_q' })
 
-// Whether Stop still says an input has no question row. The re-send's own row stays open until it
-// is answered, so the open-question reminder is not this test's concern.
-const uncovered = async ($: Engine) => ((await stop($)).block ?? '').includes('no question row covers it')
+// Whether the published inputs still say an input has no question row. The re-send's own row stays
+// open until it is answered, so the open-question reminder is not this test's concern.
+const uncovered = async ($: Engine, on: On) => {
+  const reasons = await gateReasons($, on)
+  expect(reasons).toBeDefined()
+  return (reasons ?? []).some(reason => reason.includes('no question row covers it'))
+}
 
 // Red tests: both fail before the fix, because the row for the re-send binds to the superseded
 // fragment that has the same first line.
@@ -51,7 +69,7 @@ test('a multi-line prompt cut after its first line and re-sent: the row for the 
   await ask($, whole)
   await clock.advance(1)
   await registerResend($, whole)
-  expect(await uncovered($)).toBe(false)
+  expect(await uncovered($, on)).toBe(false)
 })
 
 test('a single line over 200 characters cut and re-sent: the row for the re-send covers the re-send', async ($, on) => {
@@ -64,7 +82,7 @@ test('a single line over 200 characters cut and re-sent: the row for the re-send
   await ask($, whole)
   await clock.advance(1)
   await registerResend($, whole)
-  expect(await uncovered($)).toBe(false)
+  expect(await uncovered($, on)).toBe(false)
 })
 
 // Pins: these pass before the change and hold after it.
@@ -76,7 +94,7 @@ test('pin: the classifier turned off after a fragment was recorded, a later plai
   // Not admitted (no question mark, no question word first), so only the pre-read write supersedes.
   await ask($, 'side note we need to reduce this noise')
   await clock.advance(1)
-  expect((await stop($)).block).toBeUndefined()
+  expect(await gateReasons($, on)).toEqual([])
 })
 
 test(`pin: user text followed by exactly the ${FLOOR.length}-character doorbell floor is stripped`, async ($, on) => {
@@ -107,7 +125,7 @@ test('pin: a fragment of exactly 2,000 characters is recorded and superseded by 
   await ask($, whole)
   await clock.advance(1)
   await registerResend($, whole)
-  expect(await uncovered($)).toBe(false)
+  expect(await uncovered($, on)).toBe(false)
 })
 
 test('pin: a fragment of 2,001 characters is not recorded, so its own row is still demanded', async ($, on) => {
@@ -118,5 +136,5 @@ test('pin: a fragment of 2,001 characters is not recorded, so its own row is sti
   await ask($, whole)
   await clock.advance(1)
   await registerResend($, whole)
-  expect((await stop($)).block).toContain('classifier labelled a prompt a question ("alpha\n')
+  expect((await gateReasons($, on))?.filter(reason => reason.includes('classifier labelled a prompt a question ("alpha\n'))).toHaveLength(1)
 })

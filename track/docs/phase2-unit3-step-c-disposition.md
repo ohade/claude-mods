@@ -134,7 +134,8 @@ for the other two block types:
    itself. It could therefore still block when the command hook had read an older snapshot, for
    example after a failed publish that followed an edit. Such a turn now ends without a block. Every
    mutation tool, label and response capture republishes the snapshot, so the gap is a failed or stale
-   publish only. Status on 2026-11-11: waiting for Ohad's confirmation before this step lands.
+   publish only. Ohad accepted it on 2026-12-03 ("Yes, resume and land": accept the dropped
+   fallback).
 
 ## Left open by the review (low, for unit 5)
 
@@ -157,3 +158,26 @@ for the other two block types:
 - The comment above the `classic.Stop` registration in `register.tsx` still says the module holds
   the turn.
   - Unit 5 part 5b: not changed; `register.tsx` was outside part 5b's scope, so this stays open.
+
+## Cases added on main after 6aaefb8, rewritten at the 2026-12-03 merge
+
+These two files came from main after the split, so step C did not see them. Each case below expected a module-made Stop decision and now asserts what the module publishes for the command hook (`TRACK_GATE_SNAPSHOT` `inputs[].reason`) and that the module returned no block. Titles are unchanged and are given as the runner prints them.
+
+| # | Test file | Case | What it asserted | New home |
+|---:|---|---|---|---|
+| 106 | `tests/doorbell-fragment.test.tsx` | a prompt cut by the doorbell and re-sent whole demands no row of its own: the real question is wha | the module's own Stop block for the re-send, then none after its row was tracked | rewritten in place: the published `inputs[].reason` list equals the re-send's reason, then `[]`; the module returned no block |
+| 107 | `tests/doorbell-fragment.test.tsx` | a prompt cut by the doorbell and re-sent whole demands no row of its own: side note we need to red | the module's own Stop block for the re-send, then none after its row was tracked | rewritten in place: the published `inputs[].reason` list equals the re-send's reason, then `[]`; the module returned no block |
+| 108 | `tests/doorbell-fragment.test.tsx` | a complete question with the doorbell attached still demands its row | the module's own Stop block | rewritten in place: the published `inputs[].reason` list equals the one reason; the module returned no block |
+| 109 | `tests/doorbell-fragment.test.tsx` | a later prompt that does not continue the cut question does not supersede it | the module's own Stop block | rewritten in place: the published `inputs[].reason` list equals the cut question's reason; the module returned no block |
+| 110 | `tests/doorbell-fragment.test.tsx` | a whole doorbell alone demands no row | no Stop block | rewritten in place: the published `inputs[].reason` list equals `[]`; the module returned no block |
+| 111 | `tests/doorbell-fragment.test.tsx` | a truncated doorbell alone demands no row | no Stop block | rewritten in place: the published `inputs[].reason` list equals `[]`; the module returned no block |
+| 112 | `tests/doorbell-fragment.test.tsx` | a complete short question cut by the doorbell is not superseded by a different prompt | a Stop block containing the cut prompt's quoted excerpt | rewritten in place: exactly one published `inputs[].reason` contains the excerpt; the module returned no block |
+| 113 | `tests/doorbell-fragment.test.tsx` | a complete question that is a letter-prefix of the next cut by the doorbell is not superseded by a different prompt | a Stop block containing the cut prompt's quoted excerpt | rewritten in place: exactly one published `inputs[].reason` contains the excerpt; the module returned no block |
+| 114 | `tests/doorbell-fragment.test.tsx` | a complete second line cut by the doorbell is not superseded by a different prompt | a Stop block containing the cut prompt's quoted excerpt | rewritten in place: exactly one published `inputs[].reason` contains the excerpt; the module returned no block |
+| 115 | `tests/doorbell-fragment.test.tsx` | a re-sent prompt carrying the same image tag as its cut fragment supersedes it | the module's own Stop block | rewritten in place: the published `inputs[].reason` list equals the re-send's reason; the module returned no block |
+| 116 | `tests/doorbell-fragment.test.tsx` | a fragment longer than the bound is not recorded, so its row is still demanded | a Stop block containing `classifier labelled a prompt a question` | rewritten in place: exactly one published `inputs[].reason` contains that text; the module returned no block |
+| 117 | `tests/doorbell-fits.test.tsx` | a multi-line prompt cut after its first line and re-sent: the row for the re-send covers the re-send | the Stop block did not say an input has no question row (helper `uncovered`) | rewritten in place: helper `uncovered` reads the published `inputs[].reason` list for `no question row covers it` and requires a published snapshot; the module returned no block |
+| 118 | `tests/doorbell-fits.test.tsx` | a single line over 200 characters cut and re-sent: the row for the re-send covers the re-send | the Stop block did not say an input has no question row (helper `uncovered`) | rewritten in place: helper `uncovered` reads the published `inputs[].reason` list for `no question row covers it` and requires a published snapshot; the module returned no block |
+| 119 | `tests/doorbell-fits.test.tsx` | pin: the classifier turned off after a fragment was recorded, a later plain prompt that continues it supersedes it | no Stop block | rewritten in place: the published `inputs[].reason` list equals `[]`; the module returned no block |
+| 120 | `tests/doorbell-fits.test.tsx` | pin: a fragment of exactly 2,000 characters is recorded and superseded by the re-send | the Stop block did not say an input has no question row (helper `uncovered`) | rewritten in place: helper `uncovered`, as above; the module returned no block |
+| 121 | `tests/doorbell-fits.test.tsx` | pin: a fragment of 2,001 characters is not recorded, so its own row is still demanded | a Stop block containing `classifier labelled a prompt a question ("alpha\n` | rewritten in place: exactly one published `inputs[].reason` contains that text; the module returned no block |

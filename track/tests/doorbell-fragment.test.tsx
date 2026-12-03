@@ -3,7 +3,7 @@
 // sequences are the real prompts of session 635dbccb (2026-11-16); stub model replies only.
 import { expect, mock, test } from 'claude-code/testing'
 import { EMPTY, SESSION, atomStore, pluginStore } from './kit'
-import type { Engine } from './kit'
+import type { Engine, On } from './kit'
 
 const DOORBELL = ': AMQ doorbell run amq drain --include-body then act on it'
 const USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
@@ -16,6 +16,20 @@ const SEQUENCES = [
   { cut: `the real question is wha ${DOORBELL.slice(0, -1)}`, whole: 'the real question is what should i be doing in cases where I see alert like this? what is expected [Image #1]' },
   { cut: `side note we need to ${DOORBELL}`, whole: 'side note we need to reduce this noise from this hooks? [Image #2] read the amq' },
 ]
+
+// TRACK-46 unit 3 step C: stop-gate.py, the command hook, is the only Stop decider. A case that
+// pinned the module's own block now pins the input rows the module publishes for the hook, and
+// that the module itself returns no block; tests/helpers/test_stop_inputs.py covers the hook's block.
+const gates = new WeakMap<On, { text: string }>()
+const watchGate = (on: On) => {
+  const gate = { text: '{}' }
+  gates.set(on, gate)
+  on('env.set', { name: /^TRACK_GATE_SNAPSHOT$/ }, (_, e) => { gate.text = String(e.value); return { value: {} } })
+}
+const gateReasons = async ($: Engine, on: On) => {
+  expect(((await $.classic.Stop({ stop_hook_active: false } as never)) as { block?: string }).block).toBeUndefined()
+  return (JSON.parse(gates.get(on)?.text ?? '{}') as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
+}
 
 const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean; label?: string }) => {
   const clock = mock.clock(on)
@@ -30,6 +44,7 @@ const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean; 
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('classic.Stop', () => ({}))
+  watchGate(on)
   on('command.list', () => ({ value: [{ name: 'compact', description: 'compact', source: 'builtin' as const }] }))
   const prompts: string[] = []
   on('model.complete', async (_, e) => {
@@ -41,7 +56,6 @@ const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean; 
 
 const ask = ($: Engine, text: string) => $.prompt.submit({ text, origin: { kind: 'composer' } } as never)
 const call = ($: Engine, input: Record<string, unknown>) => $.tool.call(input as never) as Promise<{ deny?: string; result?: unknown }>
-const stop = ($: Engine) => $.classic.Stop({ stop_hook_active: false } as never) as Promise<{ block?: string }>
 
 for (const { cut, whole } of SEQUENCES) {
   test(`a prompt cut by the doorbell and re-sent whole demands no row of its own: ${whole.slice(0, 24)}`, async ($, on) => {
@@ -51,9 +65,9 @@ for (const { cut, whole } of SEQUENCES) {
     await ask($, whole)
     await clock.advance(1)
     // The re-sent prompt keeps its normal handling: it still waits for its row.
-    expect((await stop($)).block).toBe(labelledFor(whole.slice(0, 80)))
+    expect(await gateReasons($, on)).toEqual([labelledFor(whole.slice(0, 80))])
     await call($, { tool: 'mcp__track__track_question', summary: 'Re-sent question', source_text: whole, tool_use_id: 'toolu_q' })
-    expect((await stop($)).block).toBeUndefined()
+    expect(await gateReasons($, on)).toEqual([])
   })
 }
 
@@ -69,7 +83,7 @@ test('a complete question with the doorbell attached still demands its row', asy
   const complete = `what is the status of the gate? ${DOORBELL}`
   await ask($, complete)
   await clock.advance(1)
-  expect((await stop($)).block).toBe(worded(complete.slice(0, 80)))
+  expect(await gateReasons($, on)).toEqual([worded(complete.slice(0, 80))])
 })
 
 test('a later prompt that does not continue the cut question does not supersede it', async ($, on) => {
@@ -78,7 +92,7 @@ test('a later prompt that does not continue the cut question does not supersede 
   await ask($, complete)
   await ask($, 'Thanks, continue.')
   await clock.advance(1)
-  expect((await stop($)).block).toBe(worded(complete.slice(0, 80)))
+  expect(await gateReasons($, on)).toEqual([worded(complete.slice(0, 80))])
 })
 
 for (const [name, text] of [['whole', DOORBELL], ['truncated', DOORBELL.slice(0, -4)]] as const) {
@@ -86,7 +100,7 @@ for (const [name, text] of [['whole', DOORBELL], ['truncated', DOORBELL.slice(0,
     const { clock } = prepare(on, { isOn: true })
     await ask($, text)
     await clock.advance(1)
-    expect((await stop($)).block).toBeUndefined()
+    expect(await gateReasons($, on)).toEqual([])
   })
 }
 
@@ -104,8 +118,8 @@ for (const { name, cut, later } of ESCAPES) {
     await ask($, cut)
     await ask($, later)
     await clock.advance(1)
-    const block = (await stop($)).block
-    expect(block).toContain(`"${cut.slice(0, 80)}"`)
+    const reasons = await gateReasons($, on)
+    expect(reasons?.filter(reason => reason.includes(`"${cut.slice(0, 80)}"`))).toHaveLength(1)
   })
 }
 
@@ -115,7 +129,7 @@ test('a re-sent prompt carrying the same image tag as its cut fragment supersede
   await clock.advance(1)
   await ask($, 'please look at this [Image #1] and tell me what is wrong with it')
   await clock.advance(1)
-  expect((await stop($)).block).toBe(labelledFor('please look at this [Image #1] and tell me what is wrong with it'))
+  expect(await gateReasons($, on)).toEqual([labelledFor('please look at this [Image #1] and tell me what is wrong with it')])
 })
 
 test('a fragment longer than the bound is not recorded, so its row is still demanded', async ($, on) => {
@@ -127,7 +141,7 @@ test('a fragment longer than the bound is not recorded, so its row is still dema
   await clock.advance(1)
   await call($, { tool: 'mcp__track__track_question', summary: 'Re-sent question', source_text: whole, tool_use_id: 'toolu_q' })
   // The re-sent prompt has its row; the unrecorded fragment still waits for its own.
-  expect((await stop($)).block).toContain('classifier labelled a prompt a question')
+  expect((await gateReasons($, on))?.filter(reason => reason.includes('classifier labelled a prompt a question'))).toHaveLength(1)
 })
 
 test('user text that merely ends like the start of a doorbell is not stripped', async ($, on) => {
