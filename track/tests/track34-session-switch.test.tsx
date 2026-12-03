@@ -1989,7 +1989,7 @@ test("FIXTURE TRACK46 owner switch: the first B viewport rewind check never judg
 
 test('FIXTURE TRACK46 owner switch: a viewport rewind check still removes a rewound question of its own session', async ($, on) => {
   // This window made the rewound question earlier, so it saw its call.
-  atomStore(on, 'seen', { session: A, ids: ['A-gone-call'] })
+  atomStore(on, 'seen', { [A]: ['A-gone-call'] })
   on('ui.render', { component: 'PromptHint' }, () => ({ type: 'Text', props: {}, children: ['hint'] }))
   const fixture = await setup(on)
   await beginA($, fixture)

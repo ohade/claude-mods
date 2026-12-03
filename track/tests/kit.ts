@@ -1,5 +1,6 @@
 import type { TestBody } from 'claude-code/testing'
 import type { PluginState } from 'claude-code'
+import { answerSourceOf } from '../hooks/answer-blocks'
 
 // Stand-ins the track tests share: a state atom and the plugin's store, each held in the test.
 
@@ -10,12 +11,9 @@ export type StateKey = keyof PluginState['track']
 export const SESSION = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
 // The provenance a window has seen (PluginState['track']['seen']) when a test's ledger stands for
 // this window's own earlier work: a rewind removes only rows whose provenance the window saw
-// (prompt-flow.ts). The marker form follows answerSourceOf there.
-export const seenOf = (l: { questions: readonly any[]; steps?: readonly any[] }, session = SESSION) => ({ session, ids: [...new Set([
-  ...l.questions.flatMap(q => {
-    const block = q.answeredBy === undefined ? /:A([1-9]\d*)$/.exec(q.answerKey ?? '') : null
-    return [q.trackedBy, q.answeredBy, q.answerRequestId, block !== null && q.answerTextHash !== undefined ? `marker:A${block[1]}:${q.answerTextHash}` : undefined]
-  }),
+// (prompt-flow.ts).
+export const seenOf = (l: { questions: readonly any[]; steps?: readonly any[] }, session = SESSION) => ({ [session]: [...new Set([
+  ...l.questions.flatMap(q => [q.trackedBy, q.answeredBy, q.answerRequestId, answerSourceOf(q)]),
   ...(l.steps ?? []).map(s => s.resultRequestId),
 ].filter((id): id is string => typeof id === 'string'))] })
 

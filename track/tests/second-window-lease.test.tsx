@@ -43,7 +43,7 @@ test('the other window keeps its rows after it exits and this window saves', asy
 
 test('a lease refused for another reason still blocks the prompt', async ($, on) => {
   // A rewind of this window's own row (its call was seen here), so the save is attempted.
-  atomStore(on, 'seen', { session: SESSION, ids: ['old-call'] })
+  atomStore(on, 'seen', { [SESSION]: ['old-call'] })
   const { proceeded } = prepare(on, 'session writer identity is unknown')
   const refused = await trackPrompt($, 'status')
   expect(proceeded.count).toBe(0)

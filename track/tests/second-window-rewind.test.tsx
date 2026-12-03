@@ -38,7 +38,7 @@ test('a prompt in a second window passes when the other window holds the writer 
 
 test('any other refused rewind save still blocks the prompt', async ($, on) => {
   // A rewind of this window's own row (its call was seen here), so the save is attempted.
-  atomStore(on, 'seen', { session: SESSION, ids: ['old-call'] })
+  atomStore(on, 'seen', { [SESSION]: ['old-call'] })
   const { store, proceeded } = prepare(on)
   store.faults.write = 'rewind store unavailable'
   const refused = await trackPrompt($, 'status')

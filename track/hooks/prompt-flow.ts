@@ -7,7 +7,7 @@ import { needsQuestion, ofTurn, waitingArrowIds } from './turn-policy'
 import { withoutStepResult, MAX_PROMPTS } from './ledger-policy'
 import { ANSWER_CHARS, truncate, headOf, norm } from './ledger-text'
 import { sameRecord as sameValue } from './durable-record'
-import { answerBlocks, answerBlockKey } from './answer-blocks'
+import { answerBlocks, answerBlockKey, answerSourceOf } from './answer-blocks'
 import { bindAnswerResponse, markerForQuestion, captureMarkerAnswer } from './question-commands'
 import { classifyTranscriptChange, printsOf } from './transcript-baseline'
 import { CLASSIFIER_KEY, CLASSIFIER_MAX_CHARS, CLASSIFIER, EMPTY_LEDGER, rowKey, reason, persistence, noteEvent, freshTurn, ownership, OwnerChanged, isOwnerCurrent, assertOwner, updateLedger, updateOwnedLedger } from './track-state'
@@ -20,15 +20,18 @@ const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
 const turn = atom({ plugin: 'track', key: 'turn' } as const, { currentId: null, gatedTurnId: null } as Turn)
 const pending = atom({ plugin: 'track', key: 'pending' } as const, { inputs: [], nextId: 1 } as Pending)
 const durability = atom({ plugin: 'track', key: 'durability' } as const, { isUnsaved: false, reason: '' } as PluginState['track']['durability'])
-// Row provenance this window has seen (PluginState['track']['seen']). Another window's rows carry
-// calls this window never ran or read, so a rewind here never removes them.
-const seen = atom({ plugin: 'track', key: 'seen' } as const, { session: null, ids: [] } as PluginState['track']['seen'])
+// Row provenance this window has seen, per session (PluginState['track']['seen']). Another
+// window's rows carry calls this window never ran or read, so a rewind here never removes them.
+// Kept per session, so switching sessions and back still judges this window's own rows.
+// Limitation: the atom starts empty after a Claude restart. Until the first transcript read notes
+// the rows it finds, a rewind of a row made before the restart is not judged.
+const seen = atom({ plugin: 'track', key: 'seen' } as const, {} as PluginState['track']['seen'])
 export async function noteSeen($: EngineInterface, session: string, ids: readonly string[]): Promise<void> {
   if (ids.length === 0) return
   await update($, seen, cur => {
-    const known = cur.session === session ? cur.ids : []
+    const known = cur[session] ?? []
     const added = [...new Set(ids)].filter(id => !known.includes(id))
-    return added.length === 0 && cur.session === session ? cur : { session, ids: [...known, ...added] }
+    return added.length === 0 ? cur : { ...cur, [session]: [...known, ...added] }
   })
 }
 const provenanceOf = (l: Ledger): string[] => [
@@ -52,14 +55,6 @@ export function forgetTranscriptBaseline(): void {
   baselineGeneration++
 }
 
-// session.messages exposes no response UUID. Bind a marker answer to its
-// stable block id and full words; a different answer with that id is absent.
-export const answerSourceOf = (q: Question) => {
-  const block = q.answeredBy === undefined ? /:A([1-9]\d*)$/.exec(q.answerKey ?? '') : null
-  return block !== null && q.answerTextHash !== undefined
-    ? `marker:A${block[1]}:${q.answerTextHash}`
-    : q.answeredBy ?? q.answerRequestId
-}
 export const judgedQuestion = (q: Question, since: number): boolean =>
   (q.trackedBy !== undefined && q.at > since) || (answerSourceOf(q) !== undefined && (q.answeredAt ?? 0) > since)
 export const judgedResultStep = (s: Step, since: number): boolean => s.resultRequestId !== undefined && (s.resultAt ?? 0) > since
@@ -77,7 +72,6 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   const l = await read($, ledger)
   const since = l.compactedAt ?? 0
   const judgedResult = (s: Step) => judgedResultStep(s, since)
-  const missingResult = (s: Step) => judgedResult(s) && gone(s.resultRequestId!)
   const hasJudged = hasJudgedRows(l)
   // With no judged row, a baseline would go stale while nothing refreshes it; drop it.
   if (!hasJudged) transcriptBaseline = undefined
@@ -112,9 +106,9 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   if (await $.session.id() !== session || generation !== baselineGeneration) return true
   // A row is rewound only when its provenance was seen here and has left the transcript. Rows
   // another window saved were never in this window's transcript, so they are never judged.
-  const seenBefore = await read($, seen)
-  const known = new Set(seenBefore.session === session ? seenBefore.ids : [])
+  const known = new Set((await read($, seen))[session] ?? [])
   const gone = (id: string) => known.has(id) && !present.has(id)
+  const missingResult = (s: Step) => judgedResult(s) && gone(s.resultRequestId!)
   await noteSeen($, session, provenanceOf(l).filter(id => present.has(id)))
   const prints = printsOf(messages)
   const change = classifyTranscriptChange(transcriptBaseline?.session === session ? transcriptBaseline.prints : undefined,
@@ -239,23 +233,16 @@ export async function observeResponse($: EngineInterface, requestId: string, tex
   // Keep this message's observation. A later turn-atom write must never
   // replace its text while leaving this message's UUID on the answer.
   let changed = false
-  let bound: string[] = []
   await updateLedger($, cur => {
     assertOwner(token, cur)
     if (answer.text === undefined) {
       changed = false
-      bound = []
       return cur
     }
     const proposal = bindAnswerResponse(cur, { text, answerText: answer.text, textHash: answer.textHash, row: answer.row, requestId, turnId: answer.turnId, order: answer.order })
     changed = proposal.changed
-    bound = proposal.ledger.questions.flatMap(q => {
-      const source = answerSourceOf(q)
-      return source !== undefined && source !== answerSourceOf(cur.questions.find(c => c.id === q.id) ?? q) ? [source] : []
-    })
     return proposal.ledger
   })
-  if (token.owner !== undefined) await noteSeen($, token.owner, bound)
   if (changed) {
     await publishGate($, token)
     await saveLedger($, token)
