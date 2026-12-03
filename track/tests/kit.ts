@@ -1,5 +1,6 @@
 import type { TestBody } from 'claude-code/testing'
 import type { PluginState } from 'claude-code'
+import { answerSourceOf } from '../hooks/answer-blocks'
 
 // Stand-ins the track tests share: a state atom and the plugin's store, each held in the test.
 
@@ -8,6 +9,13 @@ export type On = Parameters<TestBody>[1]
 export type StateKey = keyof PluginState['track']
 
 export const SESSION = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+// The provenance a window has seen (PluginState['track']['seen']) when a test's ledger stands for
+// this window's own earlier work: a rewind removes only rows whose provenance the window saw
+// (prompt-flow.ts).
+export const seenOf = (l: { questions: readonly any[]; steps?: readonly any[] }, session = SESSION) => ({ [session]: [...new Set([
+  ...l.questions.flatMap(q => [q.trackedBy, q.answeredBy, q.answerRequestId, answerSourceOf(q)]),
+  ...(l.steps ?? []).map(s => s.resultRequestId),
+].filter((id): id is string => typeof id === 'string'))] })
 
 export const EMPTY = { v: 1 as const, nextQuestionId: 1, prompts: [], questions: [], steps: [] }
 
@@ -79,6 +87,8 @@ export type WriterLockOptions = {
   // 'hold' waits for this before answering; a client that closes the stream ends the wait.
   ackHold?: Promise<void>
   grantFault?: (mode: string) => GrantFault | undefined
+  // The helper answers this mode only after the wait ends, as when another session holds store.lock.
+  grantWait?: (mode: string) => Promise<void> | undefined
   refuseRequest?: (path: string) => string | undefined
   onRequest?: (request: { path: string; text: string; grant?: LockGrant }) => void
 }
@@ -171,6 +181,11 @@ export const writerLocks = (on: On, options: WriterLockOptions = {}) => {
       grants.push(grant)
     }
     try {
+      const wait = options.grantWait?.(mode)
+      if (wait !== undefined) {
+        const waited = await until(wait, signal, dead)
+        if (waited !== 'done') return { value: { code: null, signal: waited === 'closed' ? 'SIGTERM' : 'SIGKILL' } }
+      }
       const text = JSON.stringify(shape.refusal !== undefined ? { ok: false, reason: shape.refusal } : receipt(e, mode, token, shape.state, grant))
       timeline.push(grant === undefined ? `receipt:${mode}` : `grant:${grant.id}`)
       if (shape.split) {

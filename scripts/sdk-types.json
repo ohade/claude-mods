@@ -1,11 +1,11 @@
 {
   "v": 1,
-  "version": "2.1.322",
-  "provenance": "Engine-written SDK from the native Claude Code 2.1.322 load of the Track candidate (d830fc4) on 2026-11-11, an isolated-profile session started with --plugin-dir on the worktree Track. Reviewed against the pinned 2.1.321 declarations: the API declaration differs only in its first line, the version header; no declaration changed. The tsconfig, tool and MCP files are byte-identical to the 2.1.321 pin. The complete Track fixture suite passed 1453 tests across 193 files on this engine (d830fc4, 2026-11-10). Digests only; generated API and machine-specific tool schemas remain local.",
+  "version": "2.1.333",
+  "provenance": "Engine-written SDK from the native Claude Code 2.1.333 load of the Track candidate (7064aa1, task tree and numbering) on 2026-12-02, an isolated-profile session started with --plugin-dir on an archive copy of that commit. Reviewed against the pinned 2.1.322 declarations: claude-code/index.d.ts removes no named declaration and adds 239 (638 lines removed, 8318 added); the candidate typechecks against it (npm run typecheck exit 0) and the full Track fixture suite passed 1543 tests across 200 files on this engine. tsconfig.json is byte-identical; the tool schemas changed (100 lines removed, 436 added); the MCP file is near-empty because the fresh profile has no MCP servers. Digests only; generated API and machine-specific tool schemas remain local.",
   "files": {
     "track/.claude-plugin/types/tsconfig.json": "75aed92a02defcb18af89f4d6f834c976945c28b7e09b0090776eb73c90953f2",
-    "track/.claude-plugin/types/claude-code/index.d.ts": "bfbbc814e3c033d7d9942f58a73cd57cbc5fa1edba0a664653ff4103ad4201bc",
-    "track/.claude-plugin/types/claude-code-tools/index.d.ts": "224ae35ac73b880a2d45d17d3ca822568d572e5f6df5ea73b9f0f07d1dd13e80",
-    "track/.claude-plugin/types/claude-code-mcp/index.d.ts": "c74f2a4c7a1627b5772ac436464f1819849c07407a257c08aaa2de9135275b91"
+    "track/.claude-plugin/types/claude-code/index.d.ts": "8f2c6acf07121117f548f3c134aad5b7c7651930cb8492944c3607f9ee403e79",
+    "track/.claude-plugin/types/claude-code-tools/index.d.ts": "da3d4adeaabd8463148a3ae0d73559da21d063f577a4f7ca76e0bcd9f0f65b59",
+    "track/.claude-plugin/types/claude-code-mcp/index.d.ts": "0cab298516885f406c7762cf83b84334b5f5f02e1207abc79a02d136f518354b"
   }
 }

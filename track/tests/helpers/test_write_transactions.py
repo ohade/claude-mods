@@ -666,6 +666,17 @@ class LeaseProtocolTests(TransactionFixture):
         self.assert_refused(self.spawn("write", token="wrong-owner"))
         self.assertFalse(list((self.locks / "tx").glob("*.json")))
 
+    def test_second_lease_refusal_is_the_reason_track_recognises(self):
+        # hooks/writer-lock.ts passes a second window's prompt only on this exact refusal; a reword
+        # on either side would drop every prompt there again (tests/second-window-rewind.test.tsx).
+        reason = "another loaded Track instance owns this session"
+        self.start_success("lease")
+        receipt = self.spawn("lease", token="other-" + uuid.uuid4().hex).read_record()
+        self.assertIs(receipt.get("ok"), False, receipt)
+        self.assertEqual(receipt.get("reason"), reason)
+        client = (HELPER.parent / "writer-lock.ts").read_text(encoding="utf-8")
+        self.assertIn(f"LEASE_HELD_REASON = '{reason}'", client)
+
     def test_legacy_lease_does_not_authorize_protocol2_write(self):
         environment = dict(self.environment)
         environment.pop("TRACK_LOCK_PROTOCOL")

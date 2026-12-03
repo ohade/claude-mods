@@ -9,9 +9,11 @@ import { MAX_STEPS, STEP_STATUSES, MAX_QUESTIONS, keepRestores } from './ledger-
 import { HEAD_CHARS, RESULT_CHARS, truncate, headOf, firstLineOf } from './ledger-text'
 import { savedLedger } from './stored-codecs'
 import { lookupPaneRows } from './pane-order'
+import { rowLabels } from './pane-step-tree'
 import { sameRecord as sameValue } from './durable-record'
 import { questionAdmission, questionSource, mintQuestion, mayMarkAnswer, markQuestion } from './question-commands'
-import { planInsertion, insertPlan, replacePlan, markStep, delegationError } from './step-commands'
+import { planInsertion, insertPlan, replacePlan, markStep, delegationError, taskArgsRefusal, taskPlacement } from './step-commands'
+import type { TaskGroup } from './step-commands'
 import { counted, restoreStepCount, restoreNotice } from './restore-records'
 import { restoreSource } from './restore-source'
 import { proposeRestore } from './restore-proposal'
@@ -90,7 +92,7 @@ export async function checkpointCall($: Parameters<CheckpointCallHook>[0], e: Pa
 // 'tool.call' { tool: LOOKUP_ROWS }: the registration stays in register.tsx.
 type LookupRowsCallHook = MatchedHook<'tool.call', { tool: typeof LOOKUP_ROWS }>
 export async function lookupRowsCall($: Parameters<LookupRowsCallHook>[0], e: Parameters<LookupRowsCallHook>[1]): Promise<Awaited<ReturnType<LookupRowsCallHook>>> {
-  if (e.references !== undefined && (!Array.isArray(e.references) || e.references.length > 64 || !e.references.every(reference => typeof reference === 'string' && /^[SQ]\d+$/i.test(reference)))) {
+  if (e.references !== undefined && (!Array.isArray(e.references) || e.references.length > 64 || !e.references.every(reference => typeof reference === 'string' && /^(?:S\d+(?:\.\d+)?|Q\d+)$/i.test(reference)))) {
     return { result: JSON.stringify({ ok: false, reason: 'references must contain at most 64 S/Q labels' }) }
   }
   return { result: JSON.stringify({ ok: true, rows: lookupPaneRows(await read($, ledger), e.references as string[] | undefined) }) }
@@ -259,9 +261,13 @@ export async function trackStepsCall($: Parameters<TrackStepsCallHook>[0], e: Pa
     return { deny: 'track: a subagent cannot set the session\'s steps.' }
   }
   const given = (Array.isArray(e.steps) ? e.steps : []).map(t => firstLineOf(String(t))).filter(t => t !== '').slice(0, MAX_PLAN_STEPS)
-  const tooLong = titleRefusal(given.map((text, i) => ({ label: `step ${i + 1}`, text })))
+  // Blank when the call passed a task that is not a title; the refusal below says so.
+  const taskTitle = e.task === undefined ? undefined : typeof e.task === 'string' ? firstLineOf(e.task) : ''
+  const tooLong = titleRefusal([...(taskTitle === undefined ? [] : [{ label: 'task', text: taskTitle }]), ...given.map((text, i) => ({ label: `step ${i + 1}`, text }))])
   const titles = given.map(headOf)
   if (tooLong !== undefined) return { deny: tooLong }
+  const taskRefusal = taskArgsRefusal({ task: taskTitle, group: e.group, replace: e.replace }, e.group === undefined ? [] : (await read($, ledger)).steps)
+  if (taskRefusal !== undefined) return { result: taskRefusal }
   await update($, scrollAt, cur => {
     assertOwner(token)
     return { ...cur, steps: null }
@@ -274,25 +280,44 @@ export async function trackStepsCall($: Parameters<TrackStepsCallHook>[0], e: Pa
     return { result: 'after must be a non-blank step id; no plan rows changed. Omit after only for replacement.' }
   }
   const after = e.after as string | undefined
-  if (after !== undefined) {
+  const grouped = taskTitle !== undefined || e.group !== undefined
+  if (after !== undefined || grouped) {
     // New work joins a running plan: insert after that step, ids after the highest plan id. The
     // ids are taken inside the write, so two calls in flight never take the same ones.
     const l = await read($, ledger)
-    if (after !== 'last' && !l.steps.some(s => s.id === after)) {
+    if (after !== undefined && after !== 'last' && !l.steps.some(s => s.id === after)) {
       return { result: `No step ${after}. Known steps: ${l.steps.map(s => s.id).join(', ') || 'none'}.` }
     }
     let added: Step[] = []
     let anchor: string | undefined
+    let task = undefined as TaskGroup | undefined
+    let groupRefusal = undefined as string | undefined
+    // The title is kept as a saved one is loaded, so a checkpoint of it restores to the same bytes.
+    const storedTask = taskTitle === undefined ? undefined : headOf(taskTitle)
     await updateOwnedLedger($, token, cur => {
       // "last" is the last stored plan row, cleared or not, resolved here so a plan row another
       // writer added before this write is the anchor. With no plan row it creates the plan.
-      const proposal = planInsertion(cur, after, titles.length)
+      // A task's id is likewise taken from the rows being written.
+      // A named group that left the ledger since the check above is refused here, writing nothing.
+      groupRefusal = taskArgsRefusal({ task: taskTitle, group: e.group, replace: e.replace }, cur.steps)
+      if (groupRefusal !== undefined) return cur
+      const placement = grouped ? taskPlacement(cur.steps, { task: storedTask, group: e.group as string | undefined, after }) : { target: undefined, after: after! }
+      const { target } = placement
+      task = target
+      const proposal = planInsertion(cur, placement.after, titles.length)
       anchor = proposal.anchor
-      added = proposal.ids.map((id, k) => newPlanStep(id, titles[k]!))
+      added = proposal.ids.map((id, k) => {
+        const row = newPlanStep(id, titles[k]!)
+        return target === undefined ? row : { ...row, group: target.id, groupTitle: target.title }
+      })
       return insertPlan(cur, added, anchor, session)
     })
+    if (groupRefusal !== undefined) return { result: groupRefusal }
     await coverInput($, 'steps', { source_text: e.source_text }, token)
 
+    if (task !== undefined) {
+      return { result: `Task ${task.id} "${task.title}": ${added.map(s => `${s.id} ${s.subject}`).join('; ')}. Mark each with mcp__track__mark_step as you go.` }
+    }
     if (anchor === undefined) {
       return { result: `Tracking ${added.length} steps: ${added.map(s => `${s.id} ${s.subject}`).join('; ')}. Mark each with mcp__track__mark_step as you go.` }
     }
@@ -423,7 +448,7 @@ export async function restoreTrackerCall($: Parameters<RestoreTrackerCallHook>[0
   })
   const shown = visibleSteps(steps)
   const at = shown.findIndex(s => s.status === 'in_progress')
-  const where = at < 0 ? 'None in progress.' : `In progress: S${at + 1} ${shown[at]?.subject}.`
+  const where = at < 0 ? 'None in progress.' : `In progress: ${rowLabels(shown).of(shown[at]!)} ${shown[at]?.subject}.`
   // The model reads the ids and where each question stands; the answers are for the person.
   const listed = restored.map(q => `\nQ${q.id} ${q.status} ${q.head}`).join('')
 

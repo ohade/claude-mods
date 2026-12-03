@@ -85,6 +85,10 @@ export type Step = {
   taskId?: string
   createdRequestId?: string
   sourceId?: string
+  // The task this step belongs to: its id (g1, g2, ...) and one-line title, set together. The pane
+  // draws a task as a header over its steps; a new task takes a number above every stored one.
+  group?: string
+  groupTitle?: string
   note?: string
   // Explicit work ownership, independent of whether agents run through Agent or a shell.
   delegated?: true
@@ -181,8 +185,11 @@ export type Turn = {
 // check saw no question, kept only for Haiku to judge. `label`: Haiku's, once it answered.
 // `textHash`: SHA-256 of the full text, its identity for redelivery. `rowKey`: its transcript row,
 // what a source_request_id must name. `covered`: the kind of accepted row that covered it, and
-// `questionId` the question row, which covers no other input.
-export type PendingInput = { id: number; head: string; excerpt: string; textHash: string; rowKey?: string; turnId: string | null; covered?: 'question' | 'steps'; questionId?: number; held?: true; wording?: false; label?: 'question' | 'not_question' | 'unknown'; legacy?: true }
+// `questionId` the question row, which covers no other input. `fragment`: the user's own words,
+// lowercased with whitespace collapsed and image tags dropped, when an AMQ doorbell was typed after
+// them and they do not end a sentence (so the prompt may be cut off); `superseded`: a later prompt
+// began with all of that fragment, so the user re-sent it and it needs no row.
+export type PendingInput = { id: number; head: string; excerpt: string; textHash: string; rowKey?: string; turnId: string | null; covered?: 'question' | 'steps'; questionId?: number; held?: true; wording?: false; label?: 'question' | 'not_question' | 'unknown'; legacy?: true; fragment?: string; superseded?: true }
 // legacy: admitted before its queue had an epoch, so its helper claim keeps the input:<id> name.
 // epoch: one runtime's input numbering (TRACK-46 S2); a new process restarts nextId at 1.
 export type Pending = { inputs: PendingInput[]; nextId: number; epoch?: string }
@@ -213,6 +220,7 @@ declare module 'claude-code' {
     }
     mcp__track__track_steps: {
       steps: string[]; after?: string; replace?: boolean; source_text?: string
+      task?: string; group?: string
     }
     mcp__track__restore_tracker: {
       from_session: string; replace?: boolean; expected_checkpoint?: Record<string, unknown>
@@ -248,11 +256,21 @@ declare module 'claude-code' {
       scroll: ScrollAt
       // The time the step clocks were last moved on, by a timer while a step is under way.
       tick: number
-      durability: { isUnsaved: boolean; reason: string; memorySession?: string | null; rewindSession?: string; closedByPerson?: boolean; baseline?: Baseline; rewindBaseline?: Pick<Baseline, 'session_id' | 'ledger'>; unverifiedQuestions?: Pick<Question, 'id' | 'at' | 'head'>[] }
+      // Sessions this window found open in another live Track process (a refused writer lease), so
+      // the notice shows once per session. Kept in the engine for the window's life; never saved.
+      shared: string[]
+      // Row provenance this window has seen, by session id: its own Track tool calls, the answers it
+      // captured and the ids found in its transcript reads. A rewind removes only rows whose
+      // provenance is here and has left the transcript. Kept across a plugin reload; never saved.
+      seen: Record<string, string[] | undefined>
+      durability: { isUnsaved: boolean; reason: string; memorySession?: string | null; rewindSession?: string; rewindProven?: true; closedByPerson?: boolean; baseline?: Baseline; rewindBaseline?: Pick<Baseline, 'session_id' | 'ledger'>; unverifiedQuestions?: Pick<Question, 'id' | 'at' | 'head'>[] }
       // TRACK-39 V3: a history save whose outcome is unknown, resolved before the next save.
       historyPending: { session_id: string; request_id: string; expect: { absent: true } | { seq: number; root_sha256: string } } | null
       // A restored row's saved text drawn in the pane, by question id: its question or answer side.
       reveal: Record<string, 'q' | 'a' | 'r' | undefined>
+      // The person's fold choice for a task header, by foldKey (group id and title): true folds it, false opens it,
+      // absent follows the default (folded once every step is completed). Never saved.
+      folds: Record<string, boolean | undefined>
       // When the steps' "clear all" was pressed with unfinished steps, waiting for a second press;
       // null when not armed. Never saved.
       clearArm: number | null

@@ -13,7 +13,7 @@ import { saveLegacy } from './legacy-save-flow'
 import { readHistoryView } from './history-view'
 import type { HistoryView } from './history-view'
 import { readBundle, writeBundle } from './export-bundle'
-import { cleanupRecords, clearOwnedClocks, isInlineV1Body, recoverCleanup, ensureCapacity as checkCapacity, writeVerified as writeRetentionValue } from './retention'
+import { WORK_MS, cleanupRecords, clearOwnedClocks, isInlineV1Body, recoverCleanup, ensureCapacity as checkCapacity, writeVerified as writeRetentionValue } from './retention'
 import type { Compaction, Guard, RetentionStore } from './retention'
 import { indexedStore } from './size-index'
 import { assertLedgerOwner, identifyLedger, reconcileLedger } from './reconcile'
@@ -28,7 +28,7 @@ import { classifyHistoryReceipt } from './history-receipts'
 import type { HistoryRun, HistoryOp } from './history-receipts'
 import { STORE_BUDGET, TRACK_QUESTION, SESSION_ID, ANSWER, CLASSIFIER_KEY, EMPTY_LEDGER, IDLE, reason, persistence, savedRevisions, saveRecoveries, writer, gateWrites, ringOwner, noteEvent, gateCache, configDir, sha256Hex, OwnerChanged, assertOwner, updateLedger } from './track-state'
 import type { LockStream, OwnerToken } from './track-state'
-import { closeLock, guardStates, acquireLock, writeContext, assertWriteOpen, transactionOperation, finishWrite, ensureWriter } from './writer-lock'
+import { closeLock, guardStates, acquireLock, writeContext, assertWriteOpen, transactionOperation, finishWrite, ensureWriter, LeaseHeldElsewhere } from './writer-lock'
 import type { WriteContext } from './writer-lock'
 
 // Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
@@ -409,8 +409,14 @@ export async function adoptAfterConflict($: EngineInterface, context: WriteConte
   return key
 }
 
+// The WORK_MS cleanup budget runs on the engine clock, as the writer lock deadlines do.
 export async function cleanupOwned($: EngineInterface, context: WriteContext, id: string): Promise<void> {
-  await transactionOperation(context, () => cleanupRecords(retentionStore($, context), id, probeGuard($, context), { compact: compactBody($, context) }))
+  let isBudgetSpent = false
+  const budget = $.clock.after(WORK_MS, () => { isBudgetSpent = true })
+  try {
+    await transactionOperation(context, () => cleanupRecords(retentionStore($, context), id, probeGuard($, context),
+      { compact: compactBody($, context), canStart: () => !isBudgetSpent }))
+  } finally { budget.cancel() }
 }
 
 // A save acknowledges body, durable head and index only after exact read-back.
@@ -434,6 +440,9 @@ export async function saveLedger($: EngineInterface, token?: OwnerToken): Promis
   }
   let intent: PluginState['track']['durability']
   try {
+    // Before the save reads its intent. It only drops this session's own unproven rewind, so it
+    // needs no owner check (tests/helpers/check_persistence_grants.ts freezes the lines below).
+    await forgetUnprovenRewind($, await $.session.id())
     assertOwner(token)
     intent = await read($, durability)
     id = await $.session.id()
@@ -872,6 +881,39 @@ export async function historySnapshot($: EngineInterface, id: string): Promise<{
   return run
 }
 
+// A pending rewind judged before seen provenance existed (no rewindProven) may have removed another
+// window's rows. It is dropped with the session's baseline and saved revision, so the next save
+// resumes first and merges without a base, keeping every durable row.
+async function forgetUnprovenRewind($: EngineInterface, id: string): Promise<void> {
+  const state = await read($, durability)
+  if (state.rewindSession !== id || state.rewindProven === true) return
+  savedRevisions.delete(id)
+  await update($, durability, current => {
+    if (current.rewindSession !== id || current.rewindProven === true) return current
+    const { rewindSession: _session, rewindBaseline: _rewound, baseline, ...rest } = current
+    return { ...rest, ...(baseline !== undefined && baseline.session_id !== id && { baseline }) }
+  })
+  $.ui.log('track: dropped a pending rewind judged before seen provenance; the next save keeps every saved row', { to: 'debug' })
+}
+
+// The rewind check's lease, taken when free. It waits behind queued saves and resumes, as every
+// other lease acquisition does, so 'held-elsewhere' can only mean another process holds the session
+// (ensureWriter has then marked it shared). A failure for any other reason is left to the save.
+export async function acquireRewindLease($: EngineInterface, session: string): Promise<'acquired' | 'held-elsewhere' | 'failed'> {
+  // A lease this module already holds needs no acquisition, so it cannot race and need not wait.
+  if (writer.session === session && writer.lease !== null) return 'acquired'
+  const run = persistence.queue.then(() => ensureWriter($, session))
+  persistence.queue = run.catch(() => undefined)
+  try {
+    await run
+    return 'acquired'
+  } catch (error) {
+    if (error instanceof LeaseHeldElsewhere) return 'held-elsewhere'
+    $.ui.log(`track: rewind check lease: ${reason(error)}`, { to: 'debug' })
+    return 'failed'
+  }
+}
+
 export async function resumeOwned($: EngineInterface, id: string): Promise<void> {
   const run = persistence.queue.then(async () => {
     const resumeFailure = async (error: unknown, context: WriteContext | undefined): Promise<void> => {
@@ -882,6 +924,7 @@ export async function resumeOwned($: EngineInterface, id: string): Promise<void>
       throw error
     }
     try {
+      await forgetUnprovenRewind($, id)
       if (await historyEnabled($) && await resumeRouted($, id) === 'v3') return
       await ensureWriter($, id)
     } catch (error) {

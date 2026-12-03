@@ -5,7 +5,7 @@ import type { SessionMessage } from 'claude-code'
 import type { Ledger } from '../types'
 import type { Engine, On } from './kit'
 import { checksumOf } from '../hooks/checkpoint'
-import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt } from './kit'
+import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt, seenOf } from './kit'
 
 const ANSWER = 'The saved answer remains useful after compaction.'
 const RESULT = 'The saved result remains verified after compaction.'
@@ -30,6 +30,7 @@ const prepare = async ($: Engine, on: On, options: { questionInPrefix?: boolean;
       resultRequestId: 'old-result-call', resultAt: 1200, resultText: RESULT, resultTextHash: await checksumOf(RESULT) }],
   }
   const memory = atomStore<Ledger>(on, 'ledger', initial)
+  atomStore(on, 'seen', seenOf(initial))
   const pool = blobPool(on)
   const store = pluginStore(on, { [`s:${SESSION}`]: { v: 1, session_id: SESSION, savedAt: 1, ledger: initial } })
   let changed = false

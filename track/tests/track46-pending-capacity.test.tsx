@@ -8,6 +8,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import { EMPTY, SESSION, atomStore, blobPool, pluginStore } from './kit'
 import type { Engine, On } from './kit'
 import type { Ledger, Pending } from '../types'
+// Fifty prompts in sequence take 3-5 s on a loaded machine, past the runner's 5 s default.
+const SLOW = { timeoutMs: 30000 }
 
 const USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 const QUESTION = 'Why does the retry fail?'
@@ -39,7 +41,7 @@ const fill = async ($: Engine, clock: { settle: () => Promise<void> }, count: nu
   }
 }
 
-test('S3 settled no-question prompts at capacity yield a slot to a real question', async ($, on) => {
+test('S3 settled no-question prompts at capacity yield a slot to a real question', SLOW, async ($, on) => {
   const f = prepare(on, async text => text === QUESTION ? 'question' : 'maybe')
   await fill($, f.clock, 50)
   expect(f.pending.value.inputs.length, 'all fifty prompts are pending').toBe(50)
@@ -50,7 +52,7 @@ test('S3 settled no-question prompts at capacity yield a slot to a real question
   expect(f.toasts.some(text => text.includes('was not recorded')), 'no capacity refusal').toBe(false)
 })
 
-test('S3 control: fifty questions still waiting for rows keep their slots', async ($, on) => {
+test('S3 control: fifty questions still waiting for rows keep their slots', SLOW, async ($, on) => {
   const f = prepare(on, async () => 'question')
   for (let n = 1; n <= 50; n++) {
     await submit($, `Why does part ${n} fail?`, `t${n}`)
@@ -62,7 +64,7 @@ test('S3 control: fifty questions still waiting for rows keep their slots', asyn
   expect(f.pending.value.inputs.length).toBe(50)
 })
 
-test('C2 control: a steps-covered prompt whose label is still coming keeps its slot and can still be revoked', async ($, on) => {
+test('C2 control: a steps-covered prompt whose label is still coming keeps its slot and can still be revoked', SLOW, async ($, on) => {
   let release: ((label: string) => void) | undefined
   const late = 'Fix the build.'
   const f = prepare(on, text => text === late ? new Promise<string>(resolve => { release = resolve }) : Promise.resolve(text === QUESTION ? 'question' : 'maybe'))

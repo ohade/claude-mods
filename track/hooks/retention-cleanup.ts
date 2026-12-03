@@ -18,9 +18,11 @@ const migrateInline = (store: RetentionStore, compact: Compaction, session: stri
   return compact(session, confirm)
 }
 
-export const cleanupRecords = async (store: RetentionStore, caller: string, probe: Probe, options: { compact?: Compaction } = {}): Promise<void> => {
+// canStart: false once the WORK_MS budget is spent. The engine passes one that runs on its own clock;
+// without it, the budget is WORK_MS of wall time from here.
+export const cleanupRecords = async (store: RetentionStore, caller: string, probe: Probe, options: { compact?: Compaction; canStart?: () => boolean } = {}): Promise<void> => {
   const now = Date.now()
-  const canStart = () => Date.now() - now < WORK_MS
+  const canStart = options.canStart ?? (() => Date.now() - now < WORK_MS)
   let visited = 0
   let verified = 0
   let compacting = options.compact !== undefined

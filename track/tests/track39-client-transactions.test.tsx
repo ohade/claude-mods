@@ -3,7 +3,7 @@
 // and fsync. No LIVE SDK cancellation, unload or power-loss proof.
 import { expect, mock, test } from 'claude-code/testing'
 import { checksumOf, describeCheckpoint } from '../hooks/checkpoint'
-import { EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, logs, pluginStore, trackCommand, writerLocks } from './kit'
+import { EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, logs, pluginStore, seenOf, trackCommand, writerLocks } from './kit'
 import type { Engine, GrantFault, LockAck, LockGrant, On, WriterLockOptions } from './kit'
 
 const CONFIG = '/fixture/config'
@@ -33,6 +33,7 @@ type Options = {
   refuseSet?: (key: string, value: unknown) => string | undefined
   beforeLockSpawn?: (request: { argv: readonly string[] }) => void
   splitLockReceipt?: true
+  leaseEnding?: { count: number; wait: Promise<void> }
   files?: Map<string, string>
   failPublish?: () => boolean
   holdSet?: RegExp
@@ -43,6 +44,7 @@ const fixture = (on: On, options: Options = {}) => {
   const config = options.config ?? CONFIG
   const files = options.files ?? new Map<string, string>()
   const ledger = atomStore<Record<string, unknown>>(on, 'ledger', options.ledger ?? EMPTY)
+  atomStore(on, 'seen', seenOf((options.ledger ?? EMPTY) as { questions: unknown[] }))
   atomStore(on, 'turn', { currentId: 't1', gatedTurnId: null, eventOrder: 0 })
   let release = () => {}
   const released = new Promise<void>(resolve => { release = resolve })
@@ -66,7 +68,7 @@ const fixture = (on: On, options: Options = {}) => {
   // The seeded records are copied, so the expected values never see the store's mutations.
   store = pluginStore(on, JSON.parse(JSON.stringify(options.records ?? {})) as Record<string, unknown>, undefined, {
     guardStates: options.guardStates, refuseSet: options.refuseSet, beforeLockSpawn: options.beforeLockSpawn,
-    splitLockReceipt: options.splitLockReceipt, locks: options.locks,
+    splitLockReceipt: options.splitLockReceipt, locks: options.locks, leaseEnding: options.leaseEnding,
   })
   on('state.set', { plugin: 'track', key: ['durability'] }, async (_, e, next) => {
     const result = await next(e)
@@ -941,7 +943,9 @@ test('TRACK-39 P1b a rewind timer that fires while a transaction is sealed saves
   let releaseAck = () => {}
   const ackHold = new Promise<void>(resolve => { releaseAck = resolve })
   let mounting: Promise<unknown> | undefined
-  const f = fixture(on, { ledger: REWOUND, locks: {
+  // The granted lease stays live, as the real helper's does, so the timer's rewind check needs no
+  // lease acquisition of its own (one would wait behind the sealed save, second refuter 2026-12-03).
+  const f = fixture(on, { ledger: REWOUND, leaseEnding: { count: 0, wait: new Promise<void>(() => {}) }, locks: {
     ackHold, ack: grant => f.locks.grants.indexOf(grant) === 0 ? 'hold' : 'normal',
     onRequest: request => { if (mounting === undefined && request.grant !== undefined) mounting = $.ui.mount(PROMPT_HINT) },
   } })

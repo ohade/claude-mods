@@ -154,12 +154,17 @@ def sdk_default_root(layout_root, version):
     return os.path.join(layout_root, *SDK_PARENTS, version)
 
 
+def version_triple(version):
+    return tuple(int(part) for part in version.split('.'))
+
+
 def prepare_sdk(source_root, mod, manifest, version_log, proofs_path, layout_root=None):
     """Copy only pinned engine-written inputs, never a hand-written API substitute."""
     packet_bytes = Path(manifest).read_bytes()
     packet = json.loads(packet_bytes)
     version = packet.get('version')
-    if packet.get('v') != 1 or not isinstance(version, str) or not isinstance(packet.get('files'), dict):
+    if (packet.get('v') != 1 or not isinstance(version, str) or SDK_VERSION.fullmatch(version) is None
+            or not isinstance(packet.get('files'), dict)):
         raise ValueError('SDK manifest is invalid')
     missing = None
     if not source_root:
@@ -168,8 +173,9 @@ def prepare_sdk(source_root, mod, manifest, version_log, proofs_path, layout_roo
             raise ValueError('SDK input missing: the default SDK root needs --layout-root')
         source_root, missing = sdk_default_root(layout_root, version), SDK_DEFAULT_MISSING
     installed = re.fullmatch(r'(\d+\.\d+\.\d+) \(Claude Code\)\s*', Path(version_log).read_text())
-    if installed is None or installed[1] != version:
+    if installed is None or version_triple(installed[1]) < version_triple(version):
         raise ValueError('SDK version mismatch: refresh engine-written types and reviewed hashes')
+    engine_version = installed[1]
     if missing is not None and not Path(source_root).is_dir():
         raise ValueError(missing)
     checked = check_sdk(source_root, mod, packet)
@@ -179,8 +185,13 @@ def prepare_sdk(source_root, mod, manifest, version_log, proofs_path, layout_roo
         target = destination / Path(relative).relative_to(destination.name)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+    if version_triple(engine_version) > version_triple(version):
+        # The types stay the pinned, digest-checked ones; only the operator is told the engine moved on.
+        print(f'land: warning: Claude Code {engine_version} is newer than the pinned SDK types {version}; '
+              f'typecheck used the {version} types', file=sys.stderr)
     proofs = read_json(proofs_path)
-    proofs[destination.name] = {'version': version, 'manifest_sha256': hashlib.sha256(packet_bytes).hexdigest()}
+    proofs[destination.name] = {'version': version, 'engine_version': engine_version,
+                                'manifest_sha256': hashlib.sha256(packet_bytes).hexdigest()}
     Path(proofs_path).write_text(json.dumps(proofs, sort_keys=True) + '\n')
     print(json.dumps(proofs[destination.name], sort_keys=True))
 

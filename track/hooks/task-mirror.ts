@@ -13,7 +13,7 @@ import type { OwnerToken } from './track-state'
 import { publishGate, saveLedger, savePendingCause } from './ledger-store'
 import { captureMintOwner, ownerChangedResult, isFailedCheckpointResult, restoreOwnerChangedResult, ensureOwner } from './session-owner'
 import { stepReceiptIds, recordWork, ACTIVE_STEP_NUDGE, dueActiveStepNudge } from './turn-guidance'
-import { coverInput } from './prompt-flow'
+import { coverInput, noteSeen } from './prompt-flow'
 import { dropFinishedOwners } from './track-tools'
 
 // Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
@@ -66,6 +66,8 @@ export async function ownedToolCall($: Parameters<OwnedToolCallHook>[0], e: Para
   if ([TRACK_QUESTION, TRACK_STEPS, 'TaskCreate', 'TodoWrite'].includes(e.tool) && token.owner === undefined) await captureMintOwner($)
   let completed: Awaited<ReturnType<typeof next>> | undefined
   ownedCalls.set(e.tool_use_id, token)
+  // This window ran the call, so a row it records may be judged by a later rewind here.
+  if (ownedTools.has(e.tool) && token.owner !== undefined) await noteSeen($, token.owner, [e.tool_use_id])
   try {
   if (ownedTools.has(e.tool)) assertOwner(token, beforeLedger)
   const owner = cancelOwner(beforeLedger.steps, e.tool, current.currentId)

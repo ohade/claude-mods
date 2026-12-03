@@ -216,6 +216,15 @@ running turn. Doorbells and informational notifications alone need no row. Track
   instruction suppresses this fallback. A legacy boolean delivery flag is insufficient.
   Requests found in read content count as work even when they need one command. Claude reuses
   an open step for that same work. This is a generic instruction, not transport parsing.
+- **Tasks.** `track_steps({ steps, task })` registers the steps as one named task; `group` adds
+  later steps to an existing task by its id (`g1`, `g2`, ...; the call's result names it).
+  The pane draws each task as a header (status, title, done/total) with its steps indented
+  beneath it. A task is numbered like a step (`S7`) and its steps `S7.1`, `S7.2`, ... in ledger
+  order; `lookup_rows` and the prompt's S-reference lookup use the same labels (`S7` names the task
+  and `mark_step` still takes step ids). A task whose steps are all completed folds to its
+  header, and the `▸`/`▾` toggle opens or folds any task for the session. Folding is display only
+  and is not saved, and numbers do not change when a task folds; steps without a task look and
+  behave as before.
 - **Handoffs.** A handoff that clears the session and seeds a fresh one leaves the pane empty.
   `restore_tracker({ from_session })` copies the previous session's steps back, in order, with
   their ids and statuses, and its questions not cleared, with new ids after this session's own.
@@ -319,7 +328,9 @@ types. The development packages are not loaded by the plugin.
 What it saves: acknowledged tracking mutations, captured answers, explicit UI actions, completed
 turns, and session end save the current ledger. Normal saves publish its exact JSON text in a
 write-once file named by its SHA-256 checksum under `<config>/state/track/blobs/`, where `<config>`
-is `CLAUDE_CONFIG_DIR` or the normal Claude config directory. Track verifies the file's checksum,
+is `CLAUDE_CONFIG_DIR` or the normal Claude config directory. A second account can run from its own
+config folder whose `state` is a link to the first config's `state` folder; `<config>` is then the
+config that owns the real folder, so both accounts share one store and one lock. Track verifies the file's checksum,
 UTF-8 byte count and read-back before storing a v2 pointer through `$.store` under its existing
 writer lock. Even an empty or small ledger uses a pointer when publication succeeds. The public
 checkpoint and restored ledger remain v1. Existing inline bodies remain readable. Save failures
@@ -421,7 +432,9 @@ Do not retire a legacy store until its original values and the added metadata ha
 Protocol 2 prepares crash-safe blob cleanup; that cleanup is not active. Track now calls
 `hooks/writer-lock.py` with protocol 2 for every lease, write and guard. Each spawn sets
 `TRACK_LOCK_PROTOCOL=2` and `CLAUDE_CONFIG_DIR` to the config directory Track resolved:
-`CLAUDE_CONFIG_DIR`, or `$HOME/.claude` when that is unset or empty. When that path is
+`CLAUDE_CONFIG_DIR`, or `$HOME/.claude` when that is unset or empty. If `state` in that directory
+is a link to a folder named `state`, Track resolves the directory that holds the real folder
+instead, because the helper refuses a link below its config. When that path is
 unresolved or relative, Track refuses the lock before it starts the helper. Saved history and
 blob files do not change; the in-memory Unsaved state still can. A config folder that does not
 exist yet is not a refusal: the helper creates it.
