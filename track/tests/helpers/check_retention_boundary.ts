@@ -11,7 +11,7 @@ const modules = {
   eviction: { sha: 'cf3b4b0cf5c40bd0cc79dffc8eb0e31a9325706069476a71af9f1658ad40244d', imports: ['./retention-expiry', './retention-records'] },
   capacity: { sha: 'd161d5f2a56a41b0993f2d3db419d4ceb11f5ad1eb6b74cbecd89fe5828bc9f7', imports: ['./retention-eviction', './retention-expiry', './retention-records', './size-index'] },
   journal: { sha: 'b8ef12dec96ebc63f1d820356ef6c7606f4b6d4244e7b76157a09135fe0cce75', imports: ['./checkpoint', './retention-capacity', './retention-expiry', './retention-records', './size-index'] },
-  cleanup: { sha: '9f1c587810c9da4c377e1bbc7b610a2f02959891a082ef7bcbdc529812aebf8d', imports: ['./retention-capacity', './retention-eviction', './retention-expiry', './retention-journal', './retention-records'] },
+  cleanup: { sha: 'd7f98f554ec642a993981217857db37cd87c86b8ec1e727be3d8304fef1ebceb', imports: ['./retention-capacity', './retention-eviction', './retention-expiry', './retention-journal', './retention-records'] },
 } as const
 const equalityForward = "export { sameRecord } from './durable-record'"
 
