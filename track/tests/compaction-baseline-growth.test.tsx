@@ -6,7 +6,7 @@ import type { SessionMessage } from 'claude-code'
 import type { Ledger } from '../types'
 import type { Engine, On } from './kit'
 import { checksumOf } from '../hooks/checkpoint'
-import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt } from './kit'
+import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt, seenOf } from './kit'
 
 const ANSWER = 'The saved answer remains useful after compaction.'
 const RESULT = 'The saved result remains verified after compaction.'
@@ -30,6 +30,7 @@ const prepare = async ($: Engine, on: On) => {
       resultRequestId: 'old-result-call', resultAt: 1200, resultText: RESULT, resultTextHash: await checksumOf(RESULT) }],
   }
   const memory = atomStore<Ledger>(on, 'ledger', initial)
+  const seen = atomStore(on, 'seen', seenOf(initial))
   const pool = blobPool(on)
   const store = pluginStore(on, { [`s:${SESSION}`]: { v: 1, session_id: SESSION, savedAt: 1, ledger: initial } })
   const calls: SessionMessage['toolUses'] = [
@@ -52,7 +53,7 @@ const prepare = async ($: Engine, on: On) => {
   await $.turn.complete({ answer: 'Earlier work saved', reason: 'answer', turnId: 'before-compact', durationMs: 1, isAborted: false } as never)
   const saved = async () => (await pool.logical(store, `s:${SESSION}`) as { ledger: Ledger }).ledger
   return {
-    memory, saved, clock,
+    memory, saved, clock, seen,
     current: () => messages,
     replaceTranscript: (next: SessionMessage[]) => { messages = next },
   }
@@ -89,6 +90,8 @@ test('after a compaction with its callback, a turn end keeps the callback time: 
   // The turn tracks a new question: its row and its tool call, newer than the compaction.
   fixture.memory.value = { ...fixture.memory.value, nextQuestionId: 4, questions: [...fixture.memory.value.questions,
     { id: 3, head: 'A question after the compaction', at: Date.now(), turnId: 'after-compact', status: 'open', trackedBy: 'new-question-call' }] }
+  // This window ran that tracking call, as ownedToolCall records.
+  fixture.seen.value = { ...fixture.seen.value, [SESSION]: [...(fixture.seen.value[SESSION] ?? []), 'new-question-call'] }
   fixture.replaceTranscript([summary, { role: 'user', text: ask, toolUses: [] }, { role: 'assistant', text: '',
     toolUses: [{ tool_use_id: 'new-question-call', tool: 'mcp__track__track_question', input: { summary: 'A question after the compaction' } }] }])
   await $.turn.start({ text: ask, turnId: 'after-compact' })

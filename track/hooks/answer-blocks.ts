@@ -1,3 +1,5 @@
+import type { Question } from '../types'
+
 // 2026-10-12: Q15's tracking paragraph duplicated its formatted native answer.
 // A blocks identify completed answer regions without generating a second copy.
 export type AnswerBlock = { id: number; start: number; end: number; text: string }
@@ -41,4 +43,14 @@ export const answerBlocks = (text: string): AnswerBlock[] => {
     offset = end
   }
   return open === undefined ? blocks : []
+}
+
+// The transcript identity of a question's answer. session.messages exposes no response UUID, so a
+// marker answer is bound to its stable block id and full words; a different answer with that id is
+// absent. A native answer is its mark_answered call (or verified response).
+export const answerSourceOf = (q: Pick<Question, 'answeredBy' | 'answerKey' | 'answerTextHash' | 'answerRequestId'>): string | undefined => {
+  const block = q.answeredBy === undefined ? /:A([1-9]\d*)$/.exec(q.answerKey ?? '') : null
+  return block !== null && q.answerTextHash !== undefined
+    ? `marker:A${block[1]}:${q.answerTextHash}`
+    : q.answeredBy ?? q.answerRequestId
 }

@@ -3,7 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { PluginState, SessionMessage } from 'claude-code'
 import type { Ledger } from '../types'
 import type { Engine, On } from './kit'
-import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt } from './kit'
+import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt, seenOf } from './kit'
 
 const QUESTION = { id: 1, head: 'Keep the acknowledged question', at: 1000, turnId: 'before',
   status: 'open' as const, trackedBy: 'baseline-question-call' }
@@ -38,6 +38,7 @@ const prepare = (on: On) => {
   const clock = mock.clock(on, { now: 10000 })
   const initial: Ledger = { ...EMPTY, session_id: SESSION, nextQuestionId: 2, questions: [QUESTION] }
   const memory = atomStore<Ledger>(on, 'ledger', initial)
+  atomStore(on, 'seen', seenOf(initial))
   const durability = atomStore<PluginState['track']['durability']>(on, 'durability', { isUnsaved: false, reason: '' })
   const pool = blobPool(on)
   const store = pluginStore(on, { [`s:${SESSION}`]: { v: 1, session_id: SESSION, savedAt: 1, ledger: initial } })

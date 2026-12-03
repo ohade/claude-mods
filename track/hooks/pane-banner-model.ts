@@ -34,7 +34,7 @@ export const paneBanner = (input: BannerInput) => {
         label,
         brief: label,
         questions: [],
-        steps: agentSteps.map(row => `S${row.n}`),
+        steps: agentSteps.map(row => row.label),
         counts,
       }, AMBER_SHADES[0], AMBER_GLYPH[phase % AMBER_GLYPH.length]))
     }
@@ -43,7 +43,7 @@ export const paneBanner = (input: BannerInput) => {
         label: 'Working',
         brief: 'Working',
         questions: [],
-        steps: mainSteps.map(row => `S${row.n}`),
+        steps: mainSteps.map(row => row.label),
         counts: [],
       }, GREY_SHADES[0]))
     }
@@ -58,7 +58,7 @@ export const paneBanner = (input: BannerInput) => {
         label: 'Waiting on you',
         brief: 'You',
         questions: questionRefs,
-        steps: waitingSteps.map(row => `S${row.n}`),
+        steps: waitingSteps.map(row => row.label),
         counts: [],
       }, WAITING_BLUE))
     }

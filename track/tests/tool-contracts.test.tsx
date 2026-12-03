@@ -42,7 +42,8 @@ test('native tool registration preserves all discovery contracts and its lifecyc
   // changed, to ask for short one-line titles; was c9cde67a…24f3. Then the same two descriptions say
   // the pane shows two lines (Ohad allowed a second line); was 69aaca50…b00e. Then both say a title
   // over 90 characters is refused (Ohad, 2026-11-10: "Refuse over 90"); was b82d99a4…c286.
-  expect(await checksumOf(canonical(payloads))).toBe('1796deb592f64c58b4ee0c4f37e737b6b4c13a082715c39af8f3dfdfdf537d1a')
+  // 2026-12-02 (Ohad: task tree and folding, /sidekick; re-pointed for refuter review): track_steps gains task and group; was 1796deb5…7d1a.
+  expect(await checksumOf(canonical(payloads))).toBe('06c1bee3b7840bce720e146bf19340d09ee49e0abdb1a2914e42a59ecd6bc71a')
   expect(payloads[0]!.inputSchema!.required).toEqual(['summary'])
   expect(payloads[1]!.inputSchema!.required).toEqual(['id', 'status'])
   expect(payloads[3]!.inputSchema!.required).toEqual(['from_session'])

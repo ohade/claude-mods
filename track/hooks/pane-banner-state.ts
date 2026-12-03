@@ -1,12 +1,14 @@
 // Banner activity projection; all runtime activity arrives as values.
 import type { Activity, Ledger, Question, Step } from '../types'
+import { isTaskRow, numberedRows } from './pane-step-tree'
 import { isDelegatedWork, workState } from './work-appearance'
 
 export type BannerStateInput = { l: Ledger; now: Activity; questions: Question[]; steps: Step[]; questionLabel: (id: number | string) => string }
 
 export const paneBannerState = ({ l, now, questions, steps, questionLabel }: BannerStateInput) => {
   const work = workState(l, now)
-  const numbered = steps.map((s, i) => ({ step: s, n: i + 1 }))
+  // A step is named as the pane names it: S<n>, or S<n>.<k> inside a task.
+  const numbered = numberedRows(steps).flatMap(({ label, row }) => isTaskRow(row) ? [] : [{ step: row, label }])
   const waitingSteps = numbered.filter(row => row.step.status === 'waiting')
   const agentSteps = numbered.filter(row => isDelegatedWork(row.step))
   const mainSteps = numbered.filter(row => row.step.status === 'in_progress' && row.step.delegated !== true && work === 'working')

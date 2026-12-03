@@ -1,3 +1,4 @@
+import { atom, update } from 'claude-code'
 import type { EngineInterface, Timer } from 'claude-code'
 import { truncate } from './ledger-text'
 import { configDir, writer, reason, noteEvent } from './track-state'
@@ -7,6 +8,14 @@ export type WriteGrant = { config: string; token: string; id: string; nonce: str
 export type WriteContext = { stream: LockStream; grant: WriteGrant; phase: 'open' | 'sealed'; tainted: boolean }
 
 export const closeLock = async (stream: LockStream): Promise<void> => { await stream.return({ code: null, signal: 'SIGTERM' }) }
+// A lease waits up to 3 s (acquire_lock, write_transactions.py) for the session lock and a write
+// grant up to STORE_WAIT_SECONDS (15 s) for other sessions' saves; each receipt deadline allows 2 s
+// more for helper start-up, so a held lease arrives as its refusal, not as a timeout.
+const RECEIPT_MS = { lease: 5000, write: 17000, guard: 1000 } as const
+// write_transactions.py (protocol 2) refuses a lease with this reason while another live process
+// holds the session lock past its 3 s wait.
+export const LEASE_HELD_REASON = 'another loaded Track instance owns this session'
+export class LeaseHeldElsewhere extends Error {}
 export const guardStates = new WeakMap<LockStream, 'live' | 'closed'>()
 export const writeGrants = new WeakMap<LockStream, WriteGrant>()
 export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 'guard', session: string): Promise<LockStream> {
@@ -34,9 +43,10 @@ export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 
       }
     })()
     const expired = new Promise<never>((_, reject) => {
-      deadline = $.clock.after(mode === 'guard' ? 1000 : 4000, () => reject(new Error('writer lock receipt timed out')))
+      deadline = $.clock.after(RECEIPT_MS[mode], () => reject(new Error('writer lock receipt timed out')))
     })
     const receipt = await Promise.race([reading, expired])
+    if (mode === 'lease' && receipt?.ok === false && receipt.reason === LEASE_HELD_REASON) throw new LeaseHeldElsewhere(LEASE_HELD_REASON)
     if (receipt?.ok !== true || receipt.protocol !== 2 || receipt.token !== writer.token || receipt.mode !== mode) throw new Error(receipt?.reason ?? 'writer lock receipt is incompatible')
     if (mode === 'write') {
       const transaction = receipt.transaction
@@ -138,7 +148,19 @@ export async function ensureWriter($: EngineInterface, session: string): Promise
   writer.lease = null
   writer.session = ''
   if (previous !== null) await closeLock(previous)
-  const lease = await acquireLock($, 'lease', session)
+  const until = heldElsewhereUntil.get(session)
+  if (until !== undefined && ((await clockNow($)) ?? Infinity) < until) throw new LeaseHeldElsewhere(LEASE_HELD_REASON)
+  let lease: LockStream
+  try { lease = await acquireLock($, 'lease', session) }
+  catch (error) {
+    if (error instanceof LeaseHeldElsewhere) {
+      const now = await clockNow($)
+      if (now !== undefined) heldElsewhereUntil.set(session, now + HELD_ELSEWHERE_MS)
+      await markShared($, session)
+    }
+    throw error
+  }
+  heldElsewhereUntil.delete(session)
   writer.lease = lease
   writer.session = session
   // The helper owns the flock for the lifetime of this stream. An exited
@@ -163,4 +185,31 @@ export async function ensureWriter($: EngineInterface, session: string): Promise
       }
     } finally { ended() }
   })()
+}
+
+// Declared after ensureWriter: tests/helpers/check_cwd_spawn.ts compiles closeLock through
+// acquireLock without the engine, so no atom may sit between them.
+// A refused lease is remembered for 30 s per session. While the other window stays open, each
+// later prompt or save here would otherwise wait 3 s for the same refusal.
+const HELD_ELSEWHERE_MS = 30_000
+const heldElsewhereUntil = new Map<string, number>()
+// Where no clock answers (a unit test without a mock clock), nothing is remembered.
+async function clockNow($: EngineInterface): Promise<number | undefined> {
+  try { return await $.clock.now() } catch { return undefined }
+}
+
+// Sessions whose other-window notice was shown (PluginState['track']['shared']).
+const shared = atom({ plugin: 'track', key: 'shared' } as const, [] as string[])
+
+// A refused lease means another live process has this session open and holds its save lock. The
+// person is told once per session: rows from this window save only after that window closes.
+async function markShared($: EngineInterface, session: string): Promise<void> {
+  let isNew = false
+  await update($, shared, sessions => {
+    isNew = !sessions.includes(session)
+    return isNew ? [...sessions, session] : sessions
+  })
+  if (!isNew) return
+  noteEvent($, 'writer.lease_held_elsewhere')
+  $.ui.toast('track: this session is also open in another Claude window, which holds Track\'s save lock. Rows from this window are saved only after that window closes, so close the other window.')
 }
