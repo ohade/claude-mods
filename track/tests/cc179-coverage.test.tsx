@@ -100,7 +100,7 @@ test('reusing an open question for the same words covers the prompt', async ($, 
   await ask($, ASKED)
   const ran = await call($, { tool: 'mcp__track__track_question', summary: ASKED, tool_use_id: 'toolu_q' })
   expect(String(ran.result)).toContain('Already tracked as Q1')
-  expect((await stop($)).block).toBeUndefined()
+  expect(await gateReasons($, on)).toEqual([])
 })
 
 test('a question tracked with this prompt as its source covers it', async ($, on) => {

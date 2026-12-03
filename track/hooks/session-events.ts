@@ -296,7 +296,6 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
       if (!(error instanceof OwnerChanged)) throw error
       return passThrough()
     }
-    await publishGate($, token)
   }
   let added: number | undefined
   if (trimmed !== undefined && admits) {
@@ -326,7 +325,6 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
       if (!(error instanceof OwnerChanged)) throw error
       return passThrough()
     }
-    await publishGate($, token)
     if (full) $.ui.toast(`track: ${MAX_INPUTS} prompts still wait for a Track row; this one was not recorded.`)
     // Started, not awaited: the label is read at Stop. A managed timer stops on a reload.
     if (added !== undefined && classify) {
@@ -462,7 +460,8 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
       return { ...p, inputs: p.inputs.filter(i => i.id !== dropped) }
     })
   }
-
+  // One publish after every pending write above: supersede, admission, finished tasks, held marks and the drop.
+  await publishGate($, token)
   return entered
 }
 
