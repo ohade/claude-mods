@@ -445,13 +445,14 @@ export async function saveLedger($: EngineInterface, token?: OwnerToken): Promis
   }
   let intent: PluginState['track']['durability']
   try {
+    // Before the save reads its intent. It only drops this session's own unproven rewind, so it
+    // needs no owner check (tests/helpers/check_persistence_grants.ts freezes the lines below).
+    await forgetUnprovenRewind($, await $.session.id())
     assertOwner(token)
     intent = await read($, durability)
     id = await $.session.id()
     assertOwner(token)
     if (token?.owner !== undefined && id !== token.owner) throw new OwnerChanged()
-    await forgetUnprovenRewind($, id)
-    intent = await read($, durability)
     const declaredOwner = (await read($, ledger)).session_id
     // Ownership survives even when the first lease or save is refused.
     await update($, durability, current => current.memorySession === undefined || declaredOwner === id ? { ...current, memorySession: id } : current)

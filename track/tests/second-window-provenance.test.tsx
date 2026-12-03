@@ -6,7 +6,8 @@ import { checksumOf, describeCheckpoint } from '../hooks/checkpoint'
 import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt } from './kit'
 
 const NOTICE = 'open in another Claude window'
-const tick = () => new Promise(resolve => setTimeout(resolve, 1))
+const timers = globalThis as unknown as { setTimeout: (run: () => void, ms: number) => unknown }
+const tick = () => new Promise<void>(resolve => { timers.setTimeout(resolve, 1) })
 const heads = async (store: any, pool: any) => ((await pool.logical(store, `s:${SESSION}`) as any).ledger.questions as any[]).map(q => q.head)
 const archives = (store: any) => [...store.held.keys()].filter((k: string) => k.startsWith('r:'))
 // The other window's save, written to the store as its own module would: next revision, same generation.
@@ -113,7 +114,7 @@ test('a pending rewind judged by the old code is dropped, so the other window ro
     rewindSession: SESSION, rewindBaseline: { session_id: SESSION, ledger: atBaseline } } as any)
   atomStore(on, 'turn', { currentId: 'new', gatedTurnId: null, eventOrder: 0 })
   on('session.id', () => ({ value: SESSION }))
-  on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'b-call-own' }] }] }))
+  on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'b-call-own' }] }] } as never))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
   logs(on)
   expect((await trackPrompt($, 'one')).drop).toBeUndefined()
@@ -129,7 +130,7 @@ test('the notice tells the person to close the other window, since this window s
   atomStore(on, 'turn', { currentId: 'new', gatedTurnId: null, eventOrder: 0 })
   const store = pluginStore(on, { [`s:${SESSION}`]: { v: 1, savedAt: 1, ledger: durable } }, 4 * 1024 * 1024, { leaseFailure: 'another loaded Track instance owns this session' })
   on('session.id', () => ({ value: SESSION }))
-  on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'b-call' }] }] }))
+  on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'b-call' }] }] } as never))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
   const lines = logs(on)
   expect((await trackPrompt($, 'one')).drop).toBeUndefined()
