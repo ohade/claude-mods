@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginState, Hook, MatchedHook } from 'claude-code'
-import type { Step, Turn } from '../types'
+import type { Pending, Step, Turn } from '../types'
 import { checkpointFailure } from './checkpoint'
 import type { Checkpoint } from './checkpoint'
 import { cancelReasonOf, cancelOwner } from './cancel-policy'
@@ -19,6 +19,7 @@ import { dropFinishedOwners } from './track-tools'
 // Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
 const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
 const turn = atom({ plugin: 'track', key: 'turn' } as const, { currentId: null, gatedTurnId: null } as Turn)
+const pending = atom({ plugin: 'track', key: 'pending' } as const, { inputs: [], nextId: 1 } as Pending)
 const activity = atom({ plugin: 'track', key: 'activity' } as const, IDLE)
 const durability = atom({ plugin: 'track', key: 'durability' } as const, { isUnsaved: false, reason: '' } as PluginState['track']['durability'])
 
@@ -84,6 +85,7 @@ export async function ownedToolCall($: Parameters<OwnedToolCallHook>[0], e: Para
     return ran
   }
   const before = JSON.stringify(beforeLedger)
+  const beforePending = JSON.stringify(await read($, pending))
   // TRACK-8, 2026-10-19: Stop repair replaced an active plan because marking its
   // existing step could not register the request. Only an explicit source opts
   // into reuse; repeating an old completed row is not new work.
@@ -109,7 +111,8 @@ export async function ownedToolCall($: Parameters<OwnedToolCallHook>[0], e: Para
   const touched = stepReceiptIds(e.tool, e, ran.result, beforeLedger, afterLedger)
   const recorded = await recordWork($, current, e.tool, e.tool_use_id, touched, beforeLedger, afterLedger, beforeActivity, token)
   if (before === JSON.stringify(afterLedger) && reusedStep === undefined) {
-    if (recorded) await publishGate($, token)
+    // A reused question covers its input with the ledger unchanged; the pending atom shows it.
+    if (recorded || beforePending !== JSON.stringify(await read($, pending))) await publishGate($, token)
     return ran
   }
   if (e.tool === RESTORE_TRACKER && e.expected_checkpoint !== undefined && typeof ran.result === 'string' && (JSON.parse(ran.result) as Checkpoint).ok !== true) return ran
@@ -130,6 +133,7 @@ export async function ownedToolCall($: Parameters<OwnedToolCallHook>[0], e: Para
             row.source === reusedStep.source && row.sourceId === reusedStep.sourceId && row.subject === reusedStep.subject &&
             row.taskId === reusedStep.taskId && row.createdRequestId === reusedStep.createdRequestId) {
           await coverInput($, 'steps', { source_text: e.source_text, source_request_id: e.source_request_id }, token)
+          await publishGate($, token)
         }
         const { id, subject, status, note } = row
         return { ...ran, result: `${ran.result}\nSaved row: ${JSON.stringify({ id, subject, status, ...(note !== undefined && { note }) })}` }
