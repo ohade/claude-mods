@@ -10,7 +10,8 @@ export const closeLock = async (stream: LockStream): Promise<void> => { await st
 // A write grant waits up to STORE_WAIT_SECONDS (15 s, write_transactions.py) for other
 // sessions' saves; the receipt deadline allows 2 s more for helper start-up.
 const RECEIPT_MS = { lease: 4000, write: 17000, guard: 1000 } as const
-// writer-lock.py refuses a lease with this reason while another live process holds the session.
+// write_transactions.py (protocol 2) refuses a lease with this reason while another live process
+// holds the session lock past its 3 s wait.
 export const LEASE_HELD_REASON = 'another loaded Track instance owns this session'
 export class LeaseHeldElsewhere extends Error {}
 export const guardStates = new WeakMap<LockStream, 'live' | 'closed'>()
