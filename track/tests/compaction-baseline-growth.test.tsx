@@ -91,7 +91,7 @@ test('after a compaction with its callback, a turn end keeps the callback time: 
   fixture.memory.value = { ...fixture.memory.value, nextQuestionId: 4, questions: [...fixture.memory.value.questions,
     { id: 3, head: 'A question after the compaction', at: Date.now(), turnId: 'after-compact', status: 'open', trackedBy: 'new-question-call' }] }
   // This window ran that tracking call, as ownedToolCall records.
-  fixture.seen.value = { ...fixture.seen.value, ids: [...fixture.seen.value.ids, 'new-question-call'] }
+  fixture.seen.value = { ...fixture.seen.value, [SESSION]: [...(fixture.seen.value[SESSION] ?? []), 'new-question-call'] }
   fixture.replaceTranscript([summary, { role: 'user', text: ask, toolUses: [] }, { role: 'assistant', text: '',
     toolUses: [{ tool_use_id: 'new-question-call', tool: 'mcp__track__track_question', input: { summary: 'A question after the compaction' } }] }])
   await $.turn.start({ text: ask, turnId: 'after-compact' })

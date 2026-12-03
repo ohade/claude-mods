@@ -2,7 +2,7 @@
 // lease still merges the other window's rows; a rewind must not delete them. Probes Q1a and
 // Q1-pending, plus the notice wording and a genuine rewind of this window's own row.
 import { expect, test } from 'claude-code/testing'
-import { describeCheckpoint } from '../hooks/checkpoint'
+import { checksumOf, describeCheckpoint } from '../hooks/checkpoint'
 import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt } from './kit'
 
 const NOTICE = 'open in another Claude window'
@@ -20,6 +20,18 @@ const otherSave = async (store: any, pool: any, row: any) => {
   store.held.set(`s:${SESSION}`, { v: 1, session_id: SESSION, generation: head.generation, savedAt: Date.now(), ledger, checkpoint })
   store.held.set(`h:${SESSION}`, { v: 1, session_id: SESSION, generation: head.generation, checkpoint })
 }
+
+// The other window's save of any ledger change, same revision rules as otherSave.
+const otherChange = async (store: any, pool: any, change: (l: any) => any) => {
+  const body = await pool.logical(store, `s:${SESSION}`) as any
+  const head = store.held.get(`h:${SESSION}`) as any
+  const ledger = change(body.ledger)
+  const checkpoint = await describeCheckpoint(ledger, SESSION, head.checkpoint)
+  store.held.set(`s:${SESSION}`, { v: 1, session_id: SESSION, generation: head.generation, savedAt: Date.now(), ledger, checkpoint })
+  store.held.set(`h:${SESSION}`, { v: 1, session_id: SESSION, generation: head.generation, checkpoint })
+}
+// One assistant message per call, so a rewind drops a tail of messages.
+const calls = (...ids: string[]) => ids.map(tool_use_id => ({ role: 'assistant', text: '', toolUses: [{ tool_use_id }] }))
 
 test('a window never refused keeps the rows the other window saved while its lease was gone', async ($, on) => {
   const pool = blobPool(on)
@@ -147,4 +159,53 @@ test('a row this window made is still removed when its turn is rewound before an
   transcript = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'w-call-1' }] }]
   expect((await trackPrompt($, 'after rewind')).drop).toBeUndefined()
   expect(await heads(store, pool)).toEqual(['Kept row'])
+})
+
+// Fourth refuter review (2026-12-03, probe R5-P1): answers and step results the other window
+// saved carry sources this window never saw, so a rewind of this window's own row keeps them.
+test('other-window answers, marker answers and step results survive a rewind of this window own row', async ($, on) => {
+  const pool = blobPool(on)
+  atomStore(on, 'ledger', EMPTY)
+  atomStore(on, 'turn', { currentId: 'new', gatedTurnId: null, eventOrder: 0 })
+  let endLease!: () => void
+  const options: any = { leaseEnding: { count: 0, wait: new Promise<void>(resolve => { endLease = resolve }) } }
+  const store = pluginStore(on, {}, 4 * 1024 * 1024, options)
+  on('session.id', () => ({ value: SESSION }))
+  let transcript: any[] = calls('w-call-1')
+  on('session.messages', () => ({ value: transcript }))
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+  logs(on)
+  await $.tool.call({ tool: 'mcp__track__track_question', summary: 'W row 1', tool_use_id: 'w-call-1' } as never)
+  options.leaseEnding.wait = new Promise<void>(() => {})
+  endLease()
+  for (let i = 0; i < 50; i++) await tick()
+  const now = Date.now()
+  const markerText = 'O marker answer'
+  const markerHash = await checksumOf(markerText)
+  const resultText = 'O verified result'
+  const resultHash = await checksumOf(resultText)
+  // O answers W row 1 natively, adds a natively answered row and a marker-answered row, and
+  // completes a step with a verified result.
+  await otherChange(store, pool, l => ({ ...l, nextQuestionId: 60,
+    questions: [
+      ...l.questions.map((q: any) => q.trackedBy === 'w-call-1' ? { ...q, status: 'answered', answeredAt: now, answeredBy: 'o-ans-w', answerRequestId: 'o-ans-w', answerKey: 'o-ans-w', answerText: 'O answered W' } : q),
+      { id: 50, session_id: SESSION, head: 'O answered row', at: now, turnId: 'o1', status: 'answered', trackedBy: 'o-call-50', answeredAt: now, answeredBy: 'o-ans-50', answerRequestId: 'o-ans-50', answerKey: 'o-ans-50', answerText: 'O answer 50' },
+      { id: 51, session_id: SESSION, head: 'O marker row', at: now, turnId: 'o2', status: 'answered', trackedBy: 'o-call-51', answeredAt: now, answerRequestId: 'o-msg-aaaa-bbbb-cccc', answerKey: 'o-msg-aaaa-bbbb:A51', answerTextHash: markerHash, answerText: markerText },
+    ],
+    steps: [...l.steps, { id: 'plan:1', source: 'plan', subject: 'O step', status: 'completed', sourceId: `${SESSION}:plan:1`, resultRequestId: 'o-res', resultAt: now, resultText, resultTextHash: resultHash }],
+  }))
+  transcript = calls('w-call-1', 'w-call-2')
+  await $.tool.call({ tool: 'mcp__track__track_question', summary: 'W row 2', tool_use_id: 'w-call-2' } as never)
+  expect((await trackPrompt($, 'status')).drop).toBeUndefined()
+  // W genuinely rewinds its own W row 2.
+  transcript = calls('w-call-1')
+  expect((await trackPrompt($, 'after rewind')).drop).toBeUndefined()
+  const final = (await pool.logical(store, `s:${SESSION}`) as any).ledger
+  expect({
+    questions: final.questions.map((q: any) => [q.head, q.status, q.answeredBy ?? q.answerTextHash?.slice(0, 8) ?? null]),
+    steps: final.steps.map((s: any) => [s.subject, s.resultRequestId ?? null]),
+  }).toEqual({
+    questions: [['W row 1', 'answered', 'o-ans-w'], ['O answered row', 'answered', 'o-ans-50'], ['O marker row', 'answered', markerHash.slice(0, 8)]],
+    steps: [['O step', 'o-res']],
+  })
 })

@@ -122,7 +122,7 @@ test('after a plugin reload, a fresh module never judges a row this window did n
   // was then reloaded, which empties module memory but keeps engine atoms. This window saw only b-call.
   atomStore(on, 'ledger', saved)
   atomStore(on, 'durability', { isUnsaved: false, reason: '', memorySession: SESSION, baseline: { session_id: SESSION, ledger: saved, checkpoint, generation } } as any)
-  atomStore(on, 'seen', { session: SESSION, ids: ['b-call'] })
+  atomStore(on, 'seen', { [SESSION]: ['b-call'] })
   atomStore(on, 'turn', { currentId: 'new', gatedTurnId: null, eventOrder: 0 })
   on('session.id', () => ({ value: SESSION }))
   on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'b-call' }] }] }))

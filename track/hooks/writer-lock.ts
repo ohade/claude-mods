@@ -16,6 +16,14 @@ const RECEIPT_MS = { lease: 5000, write: 17000, guard: 1000 } as const
 // holds the session lock past its 3 s wait.
 export const LEASE_HELD_REASON = 'another loaded Track instance owns this session'
 export class LeaseHeldElsewhere extends Error {}
+// A refused lease is remembered for 30 s per session. While the other window stays open, each
+// later prompt or save here would otherwise wait 3 s for the same refusal.
+const HELD_ELSEWHERE_MS = 30_000
+const heldElsewhereUntil = new Map<string, number>()
+// Where no clock answers (a unit test without a mock clock), nothing is remembered.
+async function clockNow($: EngineInterface): Promise<number | undefined> {
+  try { return await $.clock.now() } catch { return undefined }
+}
 
 // Sessions whose other-window notice was shown (PluginState['track']['shared']).
 const shared = atom({ plugin: 'track', key: 'shared' } as const, [] as string[])
@@ -164,12 +172,19 @@ export async function ensureWriter($: EngineInterface, session: string): Promise
   writer.lease = null
   writer.session = ''
   if (previous !== null) await closeLock(previous)
+  const until = heldElsewhereUntil.get(session)
+  if (until !== undefined && ((await clockNow($)) ?? Infinity) < until) throw new LeaseHeldElsewhere(LEASE_HELD_REASON)
   let lease: LockStream
   try { lease = await acquireLock($, 'lease', session) }
   catch (error) {
-    if (error instanceof LeaseHeldElsewhere) await markShared($, session)
+    if (error instanceof LeaseHeldElsewhere) {
+      const now = await clockNow($)
+      if (now !== undefined) heldElsewhereUntil.set(session, now + HELD_ELSEWHERE_MS)
+      await markShared($, session)
+    }
     throw error
   }
+  heldElsewhereUntil.delete(session)
   writer.lease = lease
   writer.session = session
   // The helper owns the flock for the lifetime of this stream. An exited
