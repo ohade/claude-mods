@@ -28,7 +28,7 @@ import { classifyHistoryReceipt } from './history-receipts'
 import type { HistoryRun, HistoryOp } from './history-receipts'
 import { STORE_BUDGET, TRACK_QUESTION, SESSION_ID, ANSWER, CLASSIFIER_KEY, EMPTY_LEDGER, IDLE, reason, persistence, savedRevisions, saveRecoveries, writer, gateWrites, ringOwner, noteEvent, gateCache, configDir, sha256Hex, OwnerChanged, assertOwner, updateLedger } from './track-state'
 import type { LockStream, OwnerToken } from './track-state'
-import { closeLock, guardStates, acquireLock, writeContext, assertWriteOpen, transactionOperation, finishWrite, ensureWriter } from './writer-lock'
+import { closeLock, guardStates, acquireLock, writeContext, assertWriteOpen, transactionOperation, finishWrite, ensureWriter, LeaseHeldElsewhere } from './writer-lock'
 import type { WriteContext } from './writer-lock'
 
 // Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
@@ -434,6 +434,7 @@ export async function saveLedger($: EngineInterface, token?: OwnerToken): Promis
     if (error instanceof OwnerChanged) throw error
     if (context !== undefined) context.tainted = true
     persistence.failure = reason(error)
+    persistence.heldElsewhere = error instanceof LeaseHeldElsewhere
     if (context !== undefined && id !== undefined) {
       try { await recoverSave($, context, id) }
       catch (recoveryError) { persistence.failure += `; recovery pending: ${reason(recoveryError)}` }
@@ -493,7 +494,7 @@ export async function saveLedger($: EngineInterface, token?: OwnerToken): Promis
       updateLedger: change => updateLedger($, change),
       acknowledgeRevision: revision => { savedRevisions.set(id, revision) },
       clearRecovery: () => { saveRecoveries.delete(id) },
-      acknowledgeSave: () => { persistence.failure = ''; saved = true },
+      acknowledgeSave: () => { persistence.failure = ''; persistence.heldElsewhere = false; saved = true },
       updateState: change => update($, durability, change),
       fallbackNotice: cause => { $.ui.toast(`track: saved inline because blob storage is unavailable: ${cause}`) },
     })
@@ -785,6 +786,7 @@ export async function acknowledgeHistorySave($: EngineInterface, id: string, mem
   })
   savedRevisions.set(id, checkpoint.revision)
   persistence.failure = ''
+  persistence.heldElsewhere = false
   const preference = intended.closedByPerson
   let preferenceFailure: string | undefined
   if (preference !== undefined) {
@@ -851,6 +853,7 @@ export async function saveRouted($: EngineInterface, id: string, intent: PluginS
   } catch (error) {
     if (error instanceof OwnerChanged) throw error
     persistence.failure = reason(error)
+    persistence.heldElsewhere = false
     await update($, durability, cur => ({ ...cur, isUnsaved: true, reason: persistence.failure }))
     if (error instanceof HistoryOutcomePending) {
       $.ui.log(`track: ${persistence.failure}`, { to: 'debug' })

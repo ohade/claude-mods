@@ -9,7 +9,7 @@ import { gateable, looksLikeQuestion, needsQuestion, withoutDoorbell } from './t
 import { MAX_STEPS, withStatus, STEP_STATUSES } from './ledger-policy'
 import { headOf } from './ledger-text'
 import { toolContracts } from './tool-contracts'
-import { PANE, STEP_RESULT, STEPS, ANSWER, RULE, AGENT_TASK, EMPTY_LEDGER, IDLE, textOf, reason, writer, noteEvent, freshTurn, ownership, OwnerChanged, isOwnerCurrent, assertOwner, updateLedger } from './track-state'
+import { PANE, STEP_RESULT, STEPS, ANSWER, RULE, AGENT_TASK, EMPTY_LEDGER, IDLE, textOf, reason, writer, noteEvent, freshTurn, ownership, OwnerChanged, isOwnerCurrent, assertOwner, updateLedger, persistence } from './track-state'
 import type { OwnerToken } from './track-state'
 import { closeLock } from './writer-lock'
 import { publishGate, saveLedger, saveFailureText } from './ledger-store'
@@ -18,6 +18,9 @@ import { freshnessNudge, nudgeFed, missingResultText, nudgeMissingResults, remin
 import { recordTranscriptBaseline, dropRewound, observeResponse, captureResponse, recordPrompt, classifying, labelScheduled, classifierOn, classifyInput, forgetTranscriptBaseline } from './prompt-flow'
 import { STEPS_LINE, MIDTURN_FRAME, light } from './pane-actions'
 import { dropFinishedOwners } from './track-tools'
+
+// The second-window notice is shown once per process.
+const secondWindow = { noticed: false }
 
 // Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
 const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
@@ -348,7 +351,13 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
     const kept = await dropRewound($, String(e.text ?? ''))
     // A rewind check that ran after an owner change speaks for the new owner, not for this prompt.
     assertAdmitted()
-    if (!kept) return { drop: `track: ${saveFailureText('rewind')}. Retry after storage is available.` }
+    // Another Claude process holding this session's writer lease saves its rows; no save from here
+    // can succeed while it lives, so a drop would lock this window out without protecting them.
+    if (!kept && !persistence.heldElsewhere) return { drop: `track: ${saveFailureText('rewind')}. Retry after storage is available.` }
+    if (!kept && !secondWindow.noticed) {
+      secondWindow.noticed = true
+      $.ui.toast('track: this session is open in another Claude window, which saves its Track rows. Track saves nothing from this window. Close one of the two windows.')
+    }
     const typed = e.origin?.kind === 'composer'
     // A plugin's prompt (Plannotator's review comments) can add work to a running plan.
     const fromPlugin = e.origin?.kind === 'plugin'

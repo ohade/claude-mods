@@ -10,6 +10,9 @@ export const closeLock = async (stream: LockStream): Promise<void> => { await st
 // A write grant waits up to STORE_WAIT_SECONDS (15 s, write_transactions.py) for other
 // sessions' saves; the receipt deadline allows 2 s more for helper start-up.
 const RECEIPT_MS = { lease: 4000, write: 17000, guard: 1000 } as const
+// writer-lock.py refuses a lease with this reason while another live process holds the session.
+export const LEASE_HELD_REASON = 'another loaded Track instance owns this session'
+export class LeaseHeldElsewhere extends Error {}
 export const guardStates = new WeakMap<LockStream, 'live' | 'closed'>()
 export const writeGrants = new WeakMap<LockStream, WriteGrant>()
 export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 'guard', session: string): Promise<LockStream> {
@@ -40,6 +43,7 @@ export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 
       deadline = $.clock.after(RECEIPT_MS[mode], () => reject(new Error('writer lock receipt timed out')))
     })
     const receipt = await Promise.race([reading, expired])
+    if (mode === 'lease' && receipt?.ok === false && receipt.reason === LEASE_HELD_REASON) throw new LeaseHeldElsewhere(LEASE_HELD_REASON)
     if (receipt?.ok !== true || receipt.protocol !== 2 || receipt.token !== writer.token || receipt.mode !== mode) throw new Error(receipt?.reason ?? 'writer lock receipt is incompatible')
     if (mode === 'write') {
       const transaction = receipt.transaction
