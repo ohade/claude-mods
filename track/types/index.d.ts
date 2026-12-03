@@ -256,10 +256,14 @@ declare module 'claude-code' {
       scroll: ScrollAt
       // The time the step clocks were last moved on, by a timer while a step is under way.
       tick: number
-      // Sessions this window found open in another live Track process (a refused writer lease).
-      // No rewind is judged for them. Kept in the engine for the window's life; never saved.
+      // Sessions this window found open in another live Track process (a refused writer lease), so
+      // the notice shows once per session. Kept in the engine for the window's life; never saved.
       shared: string[]
-      durability: { isUnsaved: boolean; reason: string; memorySession?: string | null; rewindSession?: string; closedByPerson?: boolean; baseline?: Baseline; rewindBaseline?: Pick<Baseline, 'session_id' | 'ledger'>; unverifiedQuestions?: Pick<Question, 'id' | 'at' | 'head'>[] }
+      // Row provenance this window has seen for one session: its own Track tool calls, the answers it
+      // captured and the ids found in its transcript reads. A rewind removes only rows whose
+      // provenance is here and has left the transcript. Kept across a plugin reload; never saved.
+      seen: { session: string | null; ids: string[] }
+      durability: { isUnsaved: boolean; reason: string; memorySession?: string | null; rewindSession?: string; rewindProven?: true; closedByPerson?: boolean; baseline?: Baseline; rewindBaseline?: Pick<Baseline, 'session_id' | 'ledger'>; unverifiedQuestions?: Pick<Question, 'id' | 'at' | 'head'>[] }
       // TRACK-39 V3: a history save whose outcome is unknown, resolved before the next save.
       historyPending: { session_id: string; request_id: string; expect: { absent: true } | { seq: number; root_sha256: string } } | null
       // A restored row's saved text drawn in the pane, by question id: its question or answer side.

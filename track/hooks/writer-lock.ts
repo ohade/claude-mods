@@ -1,7 +1,7 @@
 import { atom, update } from 'claude-code'
-import type { EngineInterface, PluginState, Timer } from 'claude-code'
+import type { EngineInterface, Timer } from 'claude-code'
 import { truncate } from './ledger-text'
-import { configDir, writer, reason, noteEvent, savedRevisions } from './track-state'
+import { configDir, writer, reason, noteEvent } from './track-state'
 import type { LockStream } from './track-state'
 
 export type WriteGrant = { config: string; token: string; id: string; nonce: string }
@@ -17,33 +17,20 @@ const RECEIPT_MS = { lease: 5000, write: 17000, guard: 1000 } as const
 export const LEASE_HELD_REASON = 'another loaded Track instance owns this session'
 export class LeaseHeldElsewhere extends Error {}
 
-// Atom copies: identical to their declarations elsewhere (tests/helpers/architecture.ts).
+// Sessions whose other-window notice was shown (PluginState['track']['shared']).
 const shared = atom({ plugin: 'track', key: 'shared' } as const, [] as string[])
-const durability = atom({ plugin: 'track', key: 'durability' } as const, { isUnsaved: false, reason: '' } as PluginState['track']['durability'])
 
-// A refused lease means another live process has this session open. It saves rows from turns this
-// transcript lacks, which a rewind check here would judge rewound. The session stays marked for the
-// window's life (engine atoms survive a plugin reload), so no rewind is judged for it again. A
-// pending rewind and the acknowledged baseline are dropped with the first mark: with neither, the
-// next save resumes first and keeps every durable row, including rows that rewind removed here.
+// A refused lease means another live process has this session open and holds its save lock. The
+// person is told once per session: rows from this window save only after that window closes.
 async function markShared($: EngineInterface, session: string): Promise<void> {
   let isNew = false
   await update($, shared, sessions => {
-    if (sessions.includes(session)) return sessions
-    isNew = true
-    return [...sessions, session]
+    isNew = !sessions.includes(session)
+    return isNew ? [...sessions, session] : sessions
   })
   if (!isNew) return
-  savedRevisions.delete(session)
-  await update($, durability, current => {
-    const { rewindSession, rewindBaseline, baseline, ...rest } = current
-    return { ...rest,
-      ...(rewindSession !== undefined && rewindSession !== session && { rewindSession }),
-      ...(rewindBaseline !== undefined && rewindBaseline.session_id !== session && { rewindBaseline }),
-      ...(baseline !== undefined && baseline.session_id !== session && { baseline }) }
-  })
   noteEvent($, 'writer.lease_held_elsewhere')
-  $.ui.toast('track: this session is also open in another Claude window. Track keeps the rows from both windows and stops checking for rewinds here. Close one of the windows.')
+  $.ui.toast('track: this session is also open in another Claude window, which holds Track\'s save lock. Rows from this window are saved only after that window closes, so close the other window.')
 }
 export const guardStates = new WeakMap<LockStream, 'live' | 'closed'>()
 export const writeGrants = new WeakMap<LockStream, WriteGrant>()

@@ -5,7 +5,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { ProcessRunResult } from 'claude-code'
 import type { Ledger } from '../types'
-import { EMPTY, atomStore, blobPool, logs, pluginStore, trackPrompt } from './kit'
+import { EMPTY, atomStore, blobPool, logs, pluginStore, seenOf, trackPrompt } from './kit'
 import type { Engine, On } from './kit'
 
 const CONFIG = '/fixture/config'
@@ -22,6 +22,7 @@ const digest = async (text: string) => Array.from(new Uint8Array(await crypto.su
 const fixture = (on: On, options: Options = {}) => {
   const clock = mock.clock(on)
   const ledger = atomStore<Ledger>(on, 'ledger', structuredClone(options.ledger ?? EMPTY))
+  atomStore(on, 'seen', seenOf(options.ledger ?? EMPTY, SESSION))
   atomStore(on, 'turn', { currentId: 't1', gatedTurnId: null, eventOrder: 0 })
   atomStore(on, 'pane', { isOpen: false, hidden: false, closedByPerson: false, autoOpenDone: true })
   atomStore(on, 'activity', { isWorking: false, agentCalls: [], askCalls: [], background: [], tasks: [] })

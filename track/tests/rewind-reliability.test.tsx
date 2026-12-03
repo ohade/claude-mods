@@ -1,7 +1,7 @@
 // FIXTURE: an old transcript read cannot remove rows added or compacted while
 // it waited. A confirmed rewind must survive restart.
 import { expect, mock, test } from 'claude-code/testing'
-import { EMPTY, SESSION, atomStore, blobPool, pluginStore, trackPrompt } from './kit'
+import { EMPTY, SESSION, atomStore, blobPool, pluginStore, seenOf, trackPrompt } from './kit'
 import type { On } from './kit'
 
 const old = { id: 1, head: 'Old question', at: 1, turnId: 'old', status: 'open', trackedBy: 'old-call' }
@@ -9,6 +9,7 @@ const prepare = (on: On) => {
   const pool = blobPool(on)
   const initial = { ...EMPTY, nextQuestionId: 2, questions: [old] }
   const l = atomStore(on, 'ledger', initial)
+  atomStore(on, 'seen', seenOf(initial))
   atomStore(on, 'turn', { currentId: 'new', gatedTurnId: null, eventOrder: 0 })
   const store = pluginStore(on, { [`s:${SESSION}`]: { v: 1, savedAt: 1, ledger: initial } })
   let session = SESSION
