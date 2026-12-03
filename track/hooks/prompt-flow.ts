@@ -157,7 +157,7 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   })
   if (changed) {
     // rewindProven: judged against seen provenance; ledger-store.ts drops a pending rewind without it.
-    await update($, durability, cur => ({ ...cur, rewindSession: session, rewindProven: true }))
+    await update($, durability, cur => ({ ...cur, rewindSession: session, rewindProven: true as const }))
     await publishGate($)
     return saveLedger($)
   }

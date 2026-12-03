@@ -7,7 +7,8 @@ import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt } f
 
 const HELD = 'another loaded Track instance owns this session'
 const NOTICE = 'open in another Claude window'
-const tick = () => new Promise(resolve => setTimeout(resolve, 1))
+const timers = globalThis as unknown as { setTimeout: (run: () => void, ms: number) => unknown }
+const tick = () => new Promise<void>(resolve => { timers.setTimeout(resolve, 1) })
 const heads = async (store: any, pool: any) => ((await pool.logical(store, `s:${SESSION}`) as any).ledger.questions as any[]).map(q => q.head)
 const archives = (store: any) => [...store.held.keys()].filter((k: string) => k.startsWith('r:'))
 
@@ -28,7 +29,7 @@ test('one window: a save and a prompt reaching for the lease together raise no o
   }
   const store = pluginStore(on, { [`s:${SESSION}`]: { v: 1, savedAt: 1, ledger: initial } }, 4 * 1024 * 1024, options)
   on('session.id', () => ({ value: SESSION }))
-  on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'own-call' }, { tool_use_id: 'b-call' }] }] }))
+  on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'own-call' }, { tool_use_id: 'b-call' }] }] } as never))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
   const lines = logs(on)
   const leaseSpawns = () => store.locks.spawns.filter((s: any) => s.argv[2] === 'lease').length
@@ -125,7 +126,7 @@ test('after a plugin reload, a fresh module never judges a row this window did n
   atomStore(on, 'seen', { [SESSION]: ['b-call'] })
   atomStore(on, 'turn', { currentId: 'new', gatedTurnId: null, eventOrder: 0 })
   on('session.id', () => ({ value: SESSION }))
-  on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'b-call' }] }] }))
+  on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'b-call' }] }] } as never))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
   logs(on)
   expect((await trackPrompt($, 'after reload')).drop).toBeUndefined()

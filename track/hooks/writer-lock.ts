@@ -16,30 +16,6 @@ const RECEIPT_MS = { lease: 5000, write: 17000, guard: 1000 } as const
 // holds the session lock past its 3 s wait.
 export const LEASE_HELD_REASON = 'another loaded Track instance owns this session'
 export class LeaseHeldElsewhere extends Error {}
-// A refused lease is remembered for 30 s per session. While the other window stays open, each
-// later prompt or save here would otherwise wait 3 s for the same refusal.
-const HELD_ELSEWHERE_MS = 30_000
-const heldElsewhereUntil = new Map<string, number>()
-// Where no clock answers (a unit test without a mock clock), nothing is remembered.
-async function clockNow($: EngineInterface): Promise<number | undefined> {
-  try { return await $.clock.now() } catch { return undefined }
-}
-
-// Sessions whose other-window notice was shown (PluginState['track']['shared']).
-const shared = atom({ plugin: 'track', key: 'shared' } as const, [] as string[])
-
-// A refused lease means another live process has this session open and holds its save lock. The
-// person is told once per session: rows from this window save only after that window closes.
-async function markShared($: EngineInterface, session: string): Promise<void> {
-  let isNew = false
-  await update($, shared, sessions => {
-    isNew = !sessions.includes(session)
-    return isNew ? [...sessions, session] : sessions
-  })
-  if (!isNew) return
-  noteEvent($, 'writer.lease_held_elsewhere')
-  $.ui.toast('track: this session is also open in another Claude window, which holds Track\'s save lock. Rows from this window are saved only after that window closes, so close the other window.')
-}
 export const guardStates = new WeakMap<LockStream, 'live' | 'closed'>()
 export const writeGrants = new WeakMap<LockStream, WriteGrant>()
 export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 'guard', session: string): Promise<LockStream> {
@@ -209,4 +185,31 @@ export async function ensureWriter($: EngineInterface, session: string): Promise
       }
     } finally { ended() }
   })()
+}
+
+// Declared after ensureWriter: tests/helpers/check_cwd_spawn.ts compiles closeLock through
+// acquireLock without the engine, so no atom may sit between them.
+// A refused lease is remembered for 30 s per session. While the other window stays open, each
+// later prompt or save here would otherwise wait 3 s for the same refusal.
+const HELD_ELSEWHERE_MS = 30_000
+const heldElsewhereUntil = new Map<string, number>()
+// Where no clock answers (a unit test without a mock clock), nothing is remembered.
+async function clockNow($: EngineInterface): Promise<number | undefined> {
+  try { return await $.clock.now() } catch { return undefined }
+}
+
+// Sessions whose other-window notice was shown (PluginState['track']['shared']).
+const shared = atom({ plugin: 'track', key: 'shared' } as const, [] as string[])
+
+// A refused lease means another live process has this session open and holds its save lock. The
+// person is told once per session: rows from this window save only after that window closes.
+async function markShared($: EngineInterface, session: string): Promise<void> {
+  let isNew = false
+  await update($, shared, sessions => {
+    isNew = !sessions.includes(session)
+    return isNew ? [...sessions, session] : sessions
+  })
+  if (!isNew) return
+  noteEvent($, 'writer.lease_held_elsewhere')
+  $.ui.toast('track: this session is also open in another Claude window, which holds Track\'s save lock. Rows from this window are saved only after that window closes, so close the other window.')
 }
