@@ -14,6 +14,7 @@ import { CLASSIFIER_KEY, CLASSIFIER_MAX_CHARS, CLASSIFIER, EMPTY_LEDGER, rowKey,
 import type { OwnerToken } from './track-state'
 import { publishGate, saveLedger } from './ledger-store'
 import { MESSAGES_CAP, captureMintOwner, ensureOwner } from './session-owner'
+import { ensureWriter, LeaseHeldElsewhere } from './writer-lock'
 
 // Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
 const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
@@ -22,6 +23,12 @@ const pending = atom({ plugin: 'track', key: 'pending' } as const, { inputs: [],
 const durability = atom({ plugin: 'track', key: 'durability' } as const, { isUnsaved: false, reason: '' } as PluginState['track']['durability'])
 
 export const rewindCheck = { isScheduled: false, lastAt: -Infinity, running: undefined as { hasPrompt: boolean; run: Promise<boolean> } | undefined }
+
+// Sessions this process found open in another Claude process. That process writes rows from turns
+// this transcript lacks, so they would read as rewound and, once it exits, a saved rewind here would
+// delete them. A rewind is never judged here again for such a session, and its rows are kept. A
+// cleanup guard or import holding the session lock over 3 s also lands here, keeping rows as well.
+const sharedSessions = new Set<string>()
 
 // The transcript last read for one session, as one cheap fingerprint per message. It lives only
 // in memory. A later read that starts with it grew; one that it starts with was rewound. A read
@@ -74,7 +81,6 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   try { session = await $.session.id() }
   catch (error) {
     persistence.failure = `rewind session identity unavailable: ${reason(error)}`
-    persistence.heldElsewhere = false
     $.ui.log(`track: ${persistence.failure}`, { to: 'debug' })
     return false
   }
@@ -82,6 +88,21 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   // transcript, where that session's calls are absent. A viewport check selects no session; the
   // next owned event loads this session's rows, and a later check judges those.
   if (l.session_id !== undefined && l.session_id !== session) return true
+  if (sharedSessions.has(session)) return true
+  try { await ensureWriter($, session) }
+  catch (error) {
+    // Any other refusal reaches the save below, which reports it and stops the prompt.
+    if (!(error instanceof LeaseHeldElsewhere)) $.ui.log(`track: rewind check lease: ${reason(error)}`, { to: 'debug' })
+    else {
+      sharedSessions.add(session)
+      await update($, durability, cur => {
+        const { rewindSession: _session, rewindBaseline: _baseline, ...rest } = cur
+        return rest
+      })
+      $.ui.toast('track: this session is also open in another Claude window, which saves its Track rows. Track saves nothing from this window. Close this window and keep the other one.')
+      return true
+    }
+  }
   if (pending === session && !(await saveLedger($))) return false
   if (!hasJudged) {
     return true
