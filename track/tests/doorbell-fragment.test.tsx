@@ -26,9 +26,11 @@ const watchGate = (on: On) => {
   gates.set(on, gate)
   on('env.set', { name: /^TRACK_GATE_SNAPSHOT$/ }, (_, e) => { gate.text = String(e.value); return { value: {} } })
 }
+// The command hook reads the snapshot published before Stop; the module's Stop-time republish serves only a continuation Stop.
 const gateReasons = async ($: Engine, on: On) => {
+  const entry = gates.get(on)?.text ?? '{}'
   expect(((await $.classic.Stop({ stop_hook_active: false } as never)) as { block?: string }).block).toBeUndefined()
-  return (JSON.parse(gates.get(on)?.text ?? '{}') as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
+  return (JSON.parse(entry) as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
 }
 
 const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean; label?: string }) => {
@@ -99,6 +101,7 @@ for (const [name, text] of [['whole', DOORBELL], ['truncated', DOORBELL.slice(0,
   test(`a ${name} doorbell alone demands no row`, async ($, on) => {
     const { clock } = prepare(on, { isOn: true })
     await ask($, text)
+    await $.turn.start({ text, turnId: 'turn-2' } as never)
     await clock.advance(1)
     expect(await gateReasons($, on)).toEqual([])
   })

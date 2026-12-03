@@ -158,6 +158,7 @@ for (const outcome of ['denied', 'failed', 'subagent'] as const) {
     fixture.work.value = outcome === 'denied' ? { deny: 'fixture denial' } : outcome === 'failed' ? { result: 'fixture failure', isError: true } : { result: 'fixture success' }
     await invoke($, 'Edit', outcome === 'subagent' ? { agentId: 'worker' } : {})
     await response($)
+    expect(fixture.snapshot().candidates).toEqual([])
     expect((await stop($)).block).toBeUndefined()
   })
 }
@@ -216,6 +217,7 @@ test('the full 1200-character main reply can put its waiting arrow after charact
   await mark($, 'waiting')
   await response($, `${'x'.repeat(1200)}\n👉 plan:1: Please approve the result.`)
   expect(fixture.turn.value.lastText?.text).not.toContain('👉')
+  expect(fixture.snapshot().candidates).toEqual([])
   expect((await stop($)).block).toBeUndefined()
 })
 

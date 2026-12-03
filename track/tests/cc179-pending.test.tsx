@@ -44,9 +44,11 @@ const watchGate = (on: On) => {
   on('session.id', () => ({ value: SESSION }))
   on('env.set', { name: /^TRACK_GATE_SNAPSHOT$/ }, (_, e) => { gate.text = String(e.value); return { value: {} } })
 }
+// The command hook reads the snapshot published before Stop; the module's Stop-time republish serves only a continuation Stop.
 const gateReasons = async ($: Engine, on: On, fields: Record<string, unknown> = {}) => {
+  const entry = gates.get(on)?.text ?? '{}'
   expect((await $.classic.Stop({ stop_hook_active: false, ...fields } as never)).block).toBeUndefined()
-  return (JSON.parse(gates.get(on)?.text ?? '{}') as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
+  return (JSON.parse(entry) as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
 }
 
 const trackAndAnswer = async ($: Engine, ledger: { value: unknown }, sourceText: string) => {
@@ -68,7 +70,8 @@ test('two uncovered question prompts are named in one block, then Stop passes', 
   await ask($, FIRST)
   await askMidTurn($, SECOND)
   expect(await gateReasons($, on)).toEqual([FIRST, SECOND].map(blockFor))
-  expect((await stop($)).block).toBeUndefined()
+  // The input stays published; stop-gate.py's claim holds it once (test_stop_inputs.py::test_input_is_held_once_across_turns_and_helper_processes).
+  expect(await gateReasons($, on)).toEqual([FIRST, SECOND].map(blockFor))
 })
 
 test('a task notification neither erases nor adds a pending question', async ($, on) => {
@@ -89,7 +92,8 @@ test('Track still publishes an uncovered prompt as a gate reason after another S
   prepare(on)
   await ask($, FIRST)
   expect(await gateReasons($, on, { stop_hook_active: true })).toEqual([blockFor(FIRST)])
-  expect((await stop($, { stop_hook_active: true })).block).toBeUndefined()
+  // The input stays published; stop-gate.py's claim holds it once (test_stop_inputs.py::test_input_is_held_once_across_turns_and_helper_processes).
+  expect(await gateReasons($, on, { stop_hook_active: true })).toEqual([blockFor(FIRST)])
 })
 
 test('the same words typed twice in one turn need one Track row', async ($, on) => {
@@ -115,5 +119,6 @@ test('a prompt typed during turn-1 is not carried into turn-2', async ($, on) =>
   expect(await gateReasons($, on)).toEqual([blockFor(FIRST)])
   await $.turn.start({ text: 'next', turnId: 'turn-2' } as never)
   await ask($, 'send it now')
-  expect((await stop($)).block).toBeUndefined()
+  // The input stays published; stop-gate.py's claim holds it once (test_stop_inputs.py::test_input_is_held_once_across_turns_and_helper_processes).
+  expect(await gateReasons($, on)).toEqual([blockFor(FIRST)])
 })
