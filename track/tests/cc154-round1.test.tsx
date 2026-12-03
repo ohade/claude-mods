@@ -39,9 +39,11 @@ const watchGate = (on: On) => {
   on('session.id', () => ({ value: SESSION }))
   on('env.set', { name: /^TRACK_GATE_SNAPSHOT$/ }, (_, e) => { gate.text = String(e.value); return { value: {} } })
 }
+// The command hook reads the snapshot published before Stop; the module's Stop-time republish serves only a continuation Stop.
 const gateReasons = async ($: Engine, on: On, fields: Record<string, unknown> = {}) => {
+  const entry = gates.get(on)?.text ?? '{}'
   expect((await $.classic.Stop({ stop_hook_active: false, ...fields } as never)).block).toBeUndefined()
-  return (JSON.parse(gates.get(on)?.text ?? '{}') as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
+  return (JSON.parse(entry) as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
 }
 
 const trackAnswered = async (
@@ -67,8 +69,8 @@ test('turn.start then prompt.submit publishes the uncovered prompt as a gate rea
   await start($, 'turn-2')
   await ask($, 'ok, u on it?', { kind: 'composer' })
   expect(await gateReasons($, on)).toEqual([blockFor('ok, u on it?')])
-  const second = await stop($)
-  expect(second.block).toBeUndefined()
+  // The input stays published; stop-gate.py's claim holds it once (test_stop_inputs.py::test_input_is_held_once_across_turns_and_helper_processes).
+  expect(await gateReasons($, on)).toEqual([blockFor('ok, u on it?')])
 })
 
 test('prompt.submit then turn.start with track_question and mark_answered does not block', async ($, on) => {
@@ -92,7 +94,8 @@ test('a later turn with no prompt does not inherit the gated excerpt', async ($,
   await ask($, 'ok, u on it?', { kind: 'composer' })
   expect(await gateReasons($, on)).toEqual([blockFor('ok, u on it?')])
   await start($, 'turn-2')
-  expect((await stop($)).block).toBeUndefined()
+  // The input stays published; stop-gate.py's claim holds it once (test_stop_inputs.py::test_input_is_held_once_across_turns_and_helper_processes).
+  expect(await gateReasons($, on)).toEqual([blockFor('ok, u on it?')])
 })
 
 test('a later doorbell prompt does not inherit the gated excerpt', async ($, on) => {
@@ -101,5 +104,6 @@ test('a later doorbell prompt does not inherit the gated excerpt', async ($, on)
   expect(await gateReasons($, on)).toEqual([blockFor('ok, u on it?')])
   await start($, 'turn-2')
   await ask($, ': AMQ doorbell run amq drain?', { kind: 'composer' })
-  expect((await stop($)).block).toBeUndefined()
+  // The input stays published; stop-gate.py's claim holds it once (test_stop_inputs.py::test_input_is_held_once_across_turns_and_helper_processes).
+  expect(await gateReasons($, on)).toEqual([blockFor('ok, u on it?')])
 })

@@ -45,9 +45,11 @@ const watchGate = (on: On) => {
   gates.set(on, gate)
   on('env.set', { name: /^TRACK_GATE_SNAPSHOT$/ }, (_, e) => { gate.text = String(e.value); return { value: {} } })
 }
+// The command hook reads the snapshot published before Stop; the module's Stop-time republish serves only a continuation Stop.
 const gateReasons = async ($: Engine, on: On, fields: Record<string, unknown> = {}) => {
+  const entry = gates.get(on)?.text ?? '{}'
   expect((await $.classic.Stop({ stop_hook_active: false, ...fields } as never)).block).toBeUndefined()
-  return (JSON.parse(gates.get(on)?.text ?? '{}') as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
+  return (JSON.parse(entry) as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
 }
 
 test('a request Haiku labelled a question is not told to use track_steps, which cannot cover it', async ($, on) => {
@@ -76,5 +78,5 @@ test('a question found only by wording keeps the track_steps advice, and steps s
   await ask($, WORDED)
   expect(await gateReasons($, on)).toEqual([wordedBlock(WORDED)])
   await call($, { tool: 'mcp__track__track_steps', steps: ['Look at 154'], source_text: WORDED, tool_use_id: 'toolu_t' })
-  expect((await stop($)).block).toBeUndefined()
+  expect(await gateReasons($, on)).toEqual([])
 })

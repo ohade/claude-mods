@@ -4,6 +4,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { EMPTY, SESSION, atomStore, pluginStore } from './kit'
 import type { Engine, On } from './kit'
+import type { Pending } from '../types'
 
 const DOORBELL = ': AMQ doorbell run amq drain --include-body then act on it'
 const FLOOR = DOORBELL.slice(0, ': AMQ doorbell'.length)
@@ -18,9 +19,11 @@ const watchGate = (on: On) => {
   gates.set(on, gate)
   on('env.set', { name: /^TRACK_GATE_SNAPSHOT$/ }, (_, e) => { gate.text = String(e.value); return { value: {} } })
 }
+// The command hook reads the snapshot published before Stop; the module's Stop-time republish serves only a continuation Stop.
 const gateReasons = async ($: Engine, on: On) => {
+  const entry = gates.get(on)?.text ?? '{}'
   expect(((await $.classic.Stop({ stop_hook_active: false } as never)) as { block?: string }).block).toBeUndefined()
-  return (JSON.parse(gates.get(on)?.text ?? '{}') as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
+  return (JSON.parse(entry) as { inputs?: Array<{ reason: string }> }).inputs?.map(row => row.reason)
 }
 
 const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean }) => {
@@ -29,7 +32,7 @@ const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean }
   const store = pluginStore(on, { classifier: { isOn: options.isOn } })
   on('session.id', () => ({ value: SESSION }))
   atomStore(on, 'ledger', { ...EMPTY, nextQuestionId: 1 })
-  atomStore(on, 'pending', { inputs: [], nextId: 1 })
+  const pending = atomStore<Pending>(on, 'pending', { inputs: [], nextId: 1 })
   atomStore(on, 'turn', { currentId: 'turn-1', gatedTurnId: null, eventOrder: 0 })
   atomStore(on, 'scroll', { questions: null, steps: null })
   atomStore(on, 'activity', { isWorking: false, agentCalls: [], askCalls: [], background: [], tasks: [] })
@@ -43,7 +46,7 @@ const prepare = (on: Parameters<typeof atomStore>[0], options: { isOn: boolean }
     prompts.push(e.prompt)
     return { value: { isAnswered: true, text: 'question', usage: USAGE } } as never
   })
-  return { clock, prompts, store }
+  return { clock, prompts, store, pending }
 }
 
 const ask = ($: Engine, text: string) => $.prompt.submit({ text, origin: { kind: 'composer' } } as never)
@@ -118,14 +121,21 @@ const sized = (keyLength: number) => {
 }
 
 test('pin: a fragment of exactly 2,000 characters is recorded and superseded by the re-send', async ($, on) => {
-  const { clock } = prepare(on, { isOn: true })
+  const { clock, pending } = prepare(on, { isOn: true })
   const { cut, whole } = sized(2000)
   await ask($, cut)
   await clock.advance(1)
+  expect(pending.value.inputs).toHaveLength(1)
+  expect(pending.value.inputs[0]?.fragment).toBeDefined()
   await ask($, whole)
   await clock.advance(1)
+  // Only the re-send waits for a row; the fragment is marked superseded.
+  const reasons = await gateReasons($, on)
+  expect(reasons).toHaveLength(1)
+  expect(reasons?.[0]).toContain(`"${whole.slice(0, 80)}"`)
+  expect(pending.value.inputs.find(i => i.fragment !== undefined)?.superseded).toBe(true)
   await registerResend($, whole)
-  expect(await uncovered($, on)).toBe(false)
+  expect(await gateReasons($, on)).toEqual([])
 })
 
 test('pin: a fragment of 2,001 characters is not recorded, so its own row is still demanded', async ($, on) => {
