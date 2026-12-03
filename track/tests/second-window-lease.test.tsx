@@ -1,6 +1,6 @@
-// FIXTURE: a window that found another Claude process holding its session's writer lease never
-// judges a rewind for that session again. Its transcript lacks the other process's tracking
-// calls, so a judged rewind would delete that process's rows once the lease frees.
+// FIXTURE: a window that finds another Claude process holding its session's writer lease keeps that
+// process's rows. Its transcript lacks the other process's tracking calls, and a rewind removes only
+// rows whose calls this window saw, so those rows are never judged, even after the lease frees.
 // Refuter review of 9d6342c, 2026-12-03 (probe F: durable ["Old question"] became ["B row"]).
 import { expect, test } from 'claude-code/testing'
 import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt } from './kit'
@@ -38,10 +38,12 @@ test('the other window keeps its rows after it exits and this window saves', asy
   const notice = lines.filter(line => line.includes('open in another Claude window'))
   expect(notice).toHaveLength(1)
   // Second refuter: the old 'saves nothing from this window' text stopped being true once the other window exits.
-  expect(notice[0]).toContain('Close one of the windows')
+  expect(notice[0]).toContain('close the other window')
 })
 
 test('a lease refused for another reason still blocks the prompt', async ($, on) => {
+  // A rewind of this window's own row (its call was seen here), so the save is attempted.
+  atomStore(on, 'seen', { session: SESSION, ids: ['old-call'] })
   const { proceeded } = prepare(on, 'session writer identity is unknown')
   const refused = await trackPrompt($, 'status')
   expect(proceeded.count).toBe(0)

@@ -1,6 +1,6 @@
-// Second refuter review of the second-window fix (2026-12-03), probes A-D: the "open in another
-// window" mark must survive a plugin reload, be set by every refused lease, keep rows a pending
-// false rewind removed, and never fire in a single window.
+// Second refuter review of the second-window fix (2026-12-03), probes A-D: the other-window notice
+// follows every refused lease and never fires in a single window; rows a pending false rewind
+// removed come back; a reload never lets a fresh module judge the other window's rows.
 import { expect, test } from 'claude-code/testing'
 import { describeCheckpoint } from '../hooks/checkpoint'
 import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, trackPrompt } from './kit'
@@ -107,7 +107,7 @@ test('a held lease puts back the rows a pending false rewind removed once the ot
   expect(await heads(store, pool)).toEqual(expect.arrayContaining(['Other window row X', 'Own row', 'Other window row Y', 'New row here']))
 })
 
-test('the mark survives a plugin reload: a marked session is not judged by a fresh module', async ($, on) => {
+test('after a plugin reload, a fresh module never judges a row this window did not see', async ($, on) => {
   const pool = blobPool(on)
   const generation = '22222222-3333-4444-8555-666666666666'
   const old = { id: 1, head: 'Old question', at: 1, turnId: 'old', status: 'open', trackedBy: 'old-call', session_id: SESSION }
@@ -119,10 +119,10 @@ test('the mark survives a plugin reload: a marked session is not judged by a fre
     [`h:${SESSION}`]: { v: 1, session_id: SESSION, generation, checkpoint },
   }, 4 * 1024 * 1024, {})
   // The end state of the held-lease flow: the other window exited and this one saved; the module
-  // was then reloaded, which empties module memory but keeps engine atoms.
+  // was then reloaded, which empties module memory but keeps engine atoms. This window saw only b-call.
   atomStore(on, 'ledger', saved)
   atomStore(on, 'durability', { isUnsaved: false, reason: '', memorySession: SESSION, baseline: { session_id: SESSION, ledger: saved, checkpoint, generation } } as any)
-  atomStore(on, 'shared', [SESSION])
+  atomStore(on, 'seen', { session: SESSION, ids: ['b-call'] })
   atomStore(on, 'turn', { currentId: 'new', gatedTurnId: null, eventOrder: 0 })
   on('session.id', () => ({ value: SESSION }))
   on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'b-call' }] }] }))

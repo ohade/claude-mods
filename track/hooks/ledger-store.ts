@@ -450,6 +450,8 @@ export async function saveLedger($: EngineInterface, token?: OwnerToken): Promis
     id = await $.session.id()
     assertOwner(token)
     if (token?.owner !== undefined && id !== token.owner) throw new OwnerChanged()
+    await forgetUnprovenRewind($, id)
+    intent = await read($, durability)
     const declaredOwner = (await read($, ledger)).session_id
     // Ownership survives even when the first lease or save is refused.
     await update($, durability, current => current.memorySession === undefined || declaredOwner === id ? { ...current, memorySession: id } : current)
@@ -889,6 +891,21 @@ export async function historySnapshot($: EngineInterface, id: string): Promise<{
   return run
 }
 
+// A pending rewind judged before seen provenance existed (no rewindProven) may have removed another
+// window's rows. It is dropped with the session's baseline and saved revision, so the next save
+// resumes first and merges without a base, keeping every durable row.
+async function forgetUnprovenRewind($: EngineInterface, id: string): Promise<void> {
+  const state = await read($, durability)
+  if (state.rewindSession !== id || state.rewindProven === true) return
+  savedRevisions.delete(id)
+  await update($, durability, current => {
+    if (current.rewindSession !== id || current.rewindProven === true) return current
+    const { rewindSession: _session, rewindBaseline: _rewound, baseline, ...rest } = current
+    return { ...rest, ...(baseline !== undefined && baseline.session_id !== id && { baseline }) }
+  })
+  $.ui.log('track: dropped a pending rewind judged before seen provenance; the next save keeps every saved row', { to: 'debug' })
+}
+
 // The rewind check's lease, taken when free. It waits behind queued saves and resumes, as every
 // other lease acquisition does, so 'held-elsewhere' can only mean another process holds the session
 // (ensureWriter has then marked it shared). A failure for any other reason is left to the save.
@@ -917,6 +934,7 @@ export async function resumeOwned($: EngineInterface, id: string): Promise<void>
       throw error
     }
     try {
+      await forgetUnprovenRewind($, id)
       if (await historyEnabled($) && await resumeRouted($, id) === 'v3') return
       await ensureWriter($, id)
     } catch (error) {

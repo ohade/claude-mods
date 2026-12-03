@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
-import { atomStore, pane, pluginStore, SESSION, writerLocks, cell, labelled, textAfter } from './kit'
+import { atomStore, pane, pluginStore, SESSION, writerLocks, cell, labelled, textAfter, seenOf } from './kit'
 
 // The kit cannot raise session.append and has no rewind event to raise (the 2.1.292 API
 // has none). These tests start from a stored ledger answered by a state.get stand-in, and
@@ -33,6 +33,8 @@ const AFTER_REWIND = [
 ]
 
 test('a prompt after /rewind drops questions tracked in rewound turns and reopens rewound answers', async ($, on) => {
+  // The rewound rows are this window's own earlier work, so it saw their calls.
+  atomStore(on, 'seen', seenOf(LEDGER))
   on('session.id', () => ({ value: SESSION }))
   const writes: Array<{ questions: QuestionRow[] }> = []
   on('state.get', { plugin: 'track', key: 'ledger' }, () => ({ value: { value: LEDGER, version: 1 } }))
@@ -182,6 +184,8 @@ test('a short inline pane shows the newest question and counts the ones above it
 // prompt. No event marks a rewind; the prompt hint redraws when the rewind puts the old
 // prompt back in the box, so that redraw schedules the same check.
 test('a prompt-hint redraw after /rewind drops the rewound question without a new prompt', async ($, on) => {
+  // The rewound rows are this window's own earlier work, so it saw their calls.
+  atomStore(on, 'seen', seenOf(LEDGER))
   on('session.id', () => ({ value: SESSION }))
   const clock = mock.clock(on)
   const writes: Array<{ questions: QuestionRow[] }> = []

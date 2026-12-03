@@ -8,6 +8,16 @@ export type On = Parameters<TestBody>[1]
 export type StateKey = keyof PluginState['track']
 
 export const SESSION = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+// The provenance a window has seen (PluginState['track']['seen']) when a test's ledger stands for
+// this window's own earlier work: a rewind removes only rows whose provenance the window saw
+// (prompt-flow.ts). The marker form follows answerSourceOf there.
+export const seenOf = (l: { questions: readonly any[]; steps?: readonly any[] }, session = SESSION) => ({ session, ids: [...new Set([
+  ...l.questions.flatMap(q => {
+    const block = q.answeredBy === undefined ? /:A([1-9]\d*)$/.exec(q.answerKey ?? '') : null
+    return [q.trackedBy, q.answeredBy, q.answerRequestId, block !== null && q.answerTextHash !== undefined ? `marker:A${block[1]}:${q.answerTextHash}` : undefined]
+  }),
+  ...(l.steps ?? []).map(s => s.resultRequestId),
+].filter((id): id is string => typeof id === 'string'))] })
 
 export const EMPTY = { v: 1 as const, nextQuestionId: 1, prompts: [], questions: [], steps: [] }
 

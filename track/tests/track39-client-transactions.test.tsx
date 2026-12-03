@@ -3,7 +3,7 @@
 // and fsync. No LIVE SDK cancellation, unload or power-loss proof.
 import { expect, mock, test } from 'claude-code/testing'
 import { checksumOf, describeCheckpoint } from '../hooks/checkpoint'
-import { EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, logs, pluginStore, trackCommand, writerLocks } from './kit'
+import { EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, logs, pluginStore, seenOf, trackCommand, writerLocks } from './kit'
 import type { Engine, GrantFault, LockAck, LockGrant, On, WriterLockOptions } from './kit'
 
 const CONFIG = '/fixture/config'
@@ -44,6 +44,7 @@ const fixture = (on: On, options: Options = {}) => {
   const config = options.config ?? CONFIG
   const files = options.files ?? new Map<string, string>()
   const ledger = atomStore<Record<string, unknown>>(on, 'ledger', options.ledger ?? EMPTY)
+  atomStore(on, 'seen', seenOf((options.ledger ?? EMPTY) as { questions: unknown[] }))
   atomStore(on, 'turn', { currentId: 't1', gatedTurnId: null, eventOrder: 0 })
   let release = () => {}
   const released = new Promise<void>(resolve => { release = resolve })

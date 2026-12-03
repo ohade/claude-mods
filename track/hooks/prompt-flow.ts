@@ -20,8 +20,21 @@ const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
 const turn = atom({ plugin: 'track', key: 'turn' } as const, { currentId: null, gatedTurnId: null } as Turn)
 const pending = atom({ plugin: 'track', key: 'pending' } as const, { inputs: [], nextId: 1 } as Pending)
 const durability = atom({ plugin: 'track', key: 'durability' } as const, { isUnsaved: false, reason: '' } as PluginState['track']['durability'])
-// Sessions this window found open in another live process (writer-lock.ts markShared).
-const shared = atom({ plugin: 'track', key: 'shared' } as const, [] as string[])
+// Row provenance this window has seen (PluginState['track']['seen']). Another window's rows carry
+// calls this window never ran or read, so a rewind here never removes them.
+const seen = atom({ plugin: 'track', key: 'seen' } as const, { session: null, ids: [] } as PluginState['track']['seen'])
+export async function noteSeen($: EngineInterface, session: string, ids: readonly string[]): Promise<void> {
+  if (ids.length === 0) return
+  await update($, seen, cur => {
+    const known = cur.session === session ? cur.ids : []
+    const added = [...new Set(ids)].filter(id => !known.includes(id))
+    return added.length === 0 && cur.session === session ? cur : { session, ids: [...known, ...added] }
+  })
+}
+const provenanceOf = (l: Ledger): string[] => [
+  ...l.questions.flatMap(q => [q.trackedBy, answerSourceOf(q)]),
+  ...l.steps.map(s => s.resultRequestId),
+].filter((id): id is string => id !== undefined)
 
 export const rewindCheck = { isScheduled: false, lastAt: -Infinity, running: undefined as { hasPrompt: boolean; run: Promise<boolean> } | undefined }
 
@@ -64,7 +77,7 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   const l = await read($, ledger)
   const since = l.compactedAt ?? 0
   const judgedResult = (s: Step) => judgedResultStep(s, since)
-  const missingResult = (s: Step) => judgedResult(s) && !present.has(s.resultRequestId!)
+  const missingResult = (s: Step) => judgedResult(s) && gone(s.resultRequestId!)
   const hasJudged = hasJudgedRows(l)
   // With no judged row, a baseline would go stale while nothing refreshes it; drop it.
   if (!hasJudged) transcriptBaseline = undefined
@@ -83,9 +96,8 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   // transcript, where that session's calls are absent. A viewport check selects no session; the
   // next owned event loads this session's rows, and a later check judges those.
   if (l.session_id !== undefined && l.session_id !== session) return true
-  // Another process with this session open saves rows from turns this transcript lacks; they are
-  // never judged here. A refused lease marks the session; the mark outlives this module.
-  if ((await read($, shared)).includes(session) || await acquireRewindLease($, session) === 'held-elsewhere') return true
+  // While another process holds the session, a rewind save here would be refused; judge later.
+  if (await acquireRewindLease($, session) === 'held-elsewhere') return true
   if (pending === session && !(await saveLedger($))) return false
   if (!hasJudged) {
     return true
@@ -98,6 +110,12 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   const blocks = messages.flatMap(m => m.role === 'assistant' ? answerBlocks(m.text) : [])
   for (const key of await Promise.all(blocks.map(async block => `marker:A${block.id}:${await checksumOf(block.text)}`))) present.add(key)
   if (await $.session.id() !== session || generation !== baselineGeneration) return true
+  // A row is rewound only when its provenance was seen here and has left the transcript. Rows
+  // another window saved were never in this window's transcript, so they are never judged.
+  const seenBefore = await read($, seen)
+  const known = new Set(seenBefore.session === session ? seenBefore.ids : [])
+  const gone = (id: string) => known.has(id) && !present.has(id)
+  await noteSeen($, session, provenanceOf(l).filter(id => present.has(id)))
   const prints = printsOf(messages)
   const change = classifyTranscriptChange(transcriptBaseline?.session === session ? transcriptBaseline.prints : undefined,
     prints, messages.at(-1), submitted)
@@ -111,8 +129,8 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
     return true
   }
   if (!l.questions.some(q =>
-    (q.trackedBy !== undefined && q.at > since && !present.has(q.trackedBy)) ||
-    (answerSourceOf(q) !== undefined && (q.answeredAt ?? 0) > since && !present.has(answerSourceOf(q)!))
+    (q.trackedBy !== undefined && q.at > since && gone(q.trackedBy)) ||
+    (answerSourceOf(q) !== undefined && (q.answeredAt ?? 0) > since && gone(answerSourceOf(q)!))
   ) && !l.steps.some(missingResult)) return true
   // Capture the pre-rewind rows in memory. The save path verifies this
   // snapshot against the durable body under its locks before adopting it.
@@ -127,9 +145,9 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
       // Only the calls judged by this read may be removed. A later tracking call,
       // answer, or compaction wins over the older transcript observation.
       if (old === undefined) return [q]
-      if (q.trackedBy === old.trackedBy && q.at === old.at && q.trackedBy !== undefined && q.at > compactedAt && !present.has(q.trackedBy)) return []
+      if (q.trackedBy === old.trackedBy && q.at === old.at && q.trackedBy !== undefined && q.at > compactedAt && gone(q.trackedBy)) return []
       const source = answerSourceOf(q)
-      if (source === undefined || source !== answerSourceOf(old) || q.answeredAt !== old.answeredAt || (q.answeredAt ?? 0) <= compactedAt || present.has(source)) return [q]
+      if (source === undefined || source !== answerSourceOf(old) || q.answeredAt !== old.answeredAt || (q.answeredAt ?? 0) <= compactedAt || !gone(source)) return [q]
       const { answerRequestId: _a, answeredBy: _by, answeredAt: _t, answerTurnId: _turn, answerOrder: _order, note: _n, answerKey: _k, answerInstance: _i, answerInstanceSession: _in, answerText: _x, answerTextHash: _hash, ...rest } = q
 
       return [{ ...rest, status: 'open' as const }]
@@ -137,14 +155,15 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
     const steps = cur.steps.map(step => {
       const old = observedSteps.get(step.id)
       if (old === undefined || step.resultRequestId !== old.resultRequestId || step.resultAt !== old.resultAt || step.resultTextHash !== old.resultTextHash ||
-          step.resultRequestId === undefined || (step.resultAt ?? 0) <= compactedAt || present.has(step.resultRequestId)) return step
+          step.resultRequestId === undefined || (step.resultAt ?? 0) <= compactedAt || !gone(step.resultRequestId)) return step
       return withoutStepResult(step)
     })
     changed = !sameValue(questions, cur.questions) || !sameValue(steps, cur.steps)
     return changed ? { ...cur, questions, steps } : cur
   })
   if (changed) {
-    await update($, durability, cur => ({ ...cur, rewindSession: session }))
+    // rewindProven: judged against seen provenance; ledger-store.ts drops a pending rewind without it.
+    await update($, durability, cur => ({ ...cur, rewindSession: session, rewindProven: true }))
     await publishGate($)
     return saveLedger($)
   }
@@ -220,16 +239,23 @@ export async function observeResponse($: EngineInterface, requestId: string, tex
   // Keep this message's observation. A later turn-atom write must never
   // replace its text while leaving this message's UUID on the answer.
   let changed = false
+  let bound: string[] = []
   await updateLedger($, cur => {
     assertOwner(token, cur)
     if (answer.text === undefined) {
       changed = false
+      bound = []
       return cur
     }
     const proposal = bindAnswerResponse(cur, { text, answerText: answer.text, textHash: answer.textHash, row: answer.row, requestId, turnId: answer.turnId, order: answer.order })
     changed = proposal.changed
+    bound = proposal.ledger.questions.flatMap(q => {
+      const source = answerSourceOf(q)
+      return source !== undefined && source !== answerSourceOf(cur.questions.find(c => c.id === q.id) ?? q) ? [source] : []
+    })
     return proposal.ledger
   })
+  if (token.owner !== undefined) await noteSeen($, token.owner, bound)
   if (changed) {
     await publishGate($, token)
     await saveLedger($, token)
@@ -254,18 +280,24 @@ export async function captureResponse($: EngineInterface, text: string, requestI
   if (blocks.length === 0) return
   const completed = await Promise.all(blocks.map(async block => ({ ...block, hash: await checksumOf(block.text) })))
   let changed = false
+  let bound: string[] = []
   await updateLedger($, cur => {
     assertOwner(token, cur)
     changed = false
+    bound = []
     const questions = cur.questions.map(q => {
       const nativeKey = q.answerRequestId !== undefined ? answerBlockKey(rowKey(q.answerRequestId), q.id) : undefined
       const block = markerForQuestion(q, completed, observed.turnId, observed.order, nativeKey)
       if (block === undefined) return q
       changed = true
-      return captureMarkerAnswer(q, { block, now: Date.now(), requestId, answerKey: answerBlockKey(rowKey(requestId), block.id), turnId: observed.turnId, order: observed.order })
+      const captured = captureMarkerAnswer(q, { block, now: Date.now(), requestId, answerKey: answerBlockKey(rowKey(requestId), block.id), turnId: observed.turnId, order: observed.order })
+      const source = answerSourceOf(captured)
+      if (source !== undefined) bound.push(source)
+      return captured
     })
     return changed ? { ...cur, questions } : cur
   })
+  if (token.owner !== undefined) await noteSeen($, token.owner, bound)
   if (changed) {
     await publishGate($, token)
     await saveLedger($, token)
