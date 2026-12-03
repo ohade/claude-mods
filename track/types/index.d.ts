@@ -256,6 +256,9 @@ declare module 'claude-code' {
       scroll: ScrollAt
       // The time the step clocks were last moved on, by a timer while a step is under way.
       tick: number
+      // Sessions this window found open in another live Track process (a refused writer lease).
+      // No rewind is judged for them. Kept in the engine for the window's life; never saved.
+      shared: string[]
       durability: { isUnsaved: boolean; reason: string; memorySession?: string | null; rewindSession?: string; closedByPerson?: boolean; baseline?: Baseline; rewindBaseline?: Pick<Baseline, 'session_id' | 'ledger'>; unverifiedQuestions?: Pick<Question, 'id' | 'at' | 'head'>[] }
       // TRACK-39 V3: a history save whose outcome is unknown, resolved before the next save.
       historyPending: { session_id: string; request_id: string; expect: { absent: true } | { seq: number; root_sha256: string } } | null

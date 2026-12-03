@@ -33,6 +33,7 @@ type Options = {
   refuseSet?: (key: string, value: unknown) => string | undefined
   beforeLockSpawn?: (request: { argv: readonly string[] }) => void
   splitLockReceipt?: true
+  leaseEnding?: { count: number; wait: Promise<void> }
   files?: Map<string, string>
   failPublish?: () => boolean
   holdSet?: RegExp
@@ -66,7 +67,7 @@ const fixture = (on: On, options: Options = {}) => {
   // The seeded records are copied, so the expected values never see the store's mutations.
   store = pluginStore(on, JSON.parse(JSON.stringify(options.records ?? {})) as Record<string, unknown>, undefined, {
     guardStates: options.guardStates, refuseSet: options.refuseSet, beforeLockSpawn: options.beforeLockSpawn,
-    splitLockReceipt: options.splitLockReceipt, locks: options.locks,
+    splitLockReceipt: options.splitLockReceipt, locks: options.locks, leaseEnding: options.leaseEnding,
   })
   on('state.set', { plugin: 'track', key: ['durability'] }, async (_, e, next) => {
     const result = await next(e)
@@ -941,7 +942,9 @@ test('TRACK-39 P1b a rewind timer that fires while a transaction is sealed saves
   let releaseAck = () => {}
   const ackHold = new Promise<void>(resolve => { releaseAck = resolve })
   let mounting: Promise<unknown> | undefined
-  const f = fixture(on, { ledger: REWOUND, locks: {
+  // The granted lease stays live, as the real helper's does, so the timer's rewind check needs no
+  // lease acquisition of its own (one would wait behind the sealed save, second refuter 2026-12-03).
+  const f = fixture(on, { ledger: REWOUND, leaseEnding: { count: 0, wait: new Promise<void>(() => {}) }, locks: {
     ackHold, ack: grant => f.locks.grants.indexOf(grant) === 0 ? 'hold' : 'normal',
     onRequest: request => { if (mounting === undefined && request.grant !== undefined) mounting = $.ui.mount(PROMPT_HINT) },
   } })

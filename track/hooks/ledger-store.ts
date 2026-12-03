@@ -28,7 +28,7 @@ import { classifyHistoryReceipt } from './history-receipts'
 import type { HistoryRun, HistoryOp } from './history-receipts'
 import { STORE_BUDGET, TRACK_QUESTION, SESSION_ID, ANSWER, CLASSIFIER_KEY, EMPTY_LEDGER, IDLE, reason, persistence, savedRevisions, saveRecoveries, writer, gateWrites, ringOwner, noteEvent, gateCache, configDir, sha256Hex, OwnerChanged, assertOwner, updateLedger } from './track-state'
 import type { LockStream, OwnerToken } from './track-state'
-import { closeLock, guardStates, acquireLock, writeContext, assertWriteOpen, transactionOperation, finishWrite, ensureWriter } from './writer-lock'
+import { closeLock, guardStates, acquireLock, writeContext, assertWriteOpen, transactionOperation, finishWrite, ensureWriter, LeaseHeldElsewhere } from './writer-lock'
 import type { WriteContext } from './writer-lock'
 
 // Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
@@ -887,6 +887,24 @@ export async function historySnapshot($: EngineInterface, id: string): Promise<{
   })
   persistence.queue = run.then(() => undefined, () => undefined)
   return run
+}
+
+// The rewind check's lease, taken when free. It waits behind queued saves and resumes, as every
+// other lease acquisition does, so 'held-elsewhere' can only mean another process holds the session
+// (ensureWriter has then marked it shared). A failure for any other reason is left to the save.
+export async function acquireRewindLease($: EngineInterface, session: string): Promise<'acquired' | 'held-elsewhere' | 'failed'> {
+  // A lease this module already holds needs no acquisition, so it cannot race and need not wait.
+  if (writer.session === session && writer.lease !== null) return 'acquired'
+  const run = persistence.queue.then(() => ensureWriter($, session))
+  persistence.queue = run.catch(() => undefined)
+  try {
+    await run
+    return 'acquired'
+  } catch (error) {
+    if (error instanceof LeaseHeldElsewhere) return 'held-elsewhere'
+    $.ui.log(`track: rewind check lease: ${reason(error)}`, { to: 'debug' })
+    return 'failed'
+  }
 }
 
 export async function resumeOwned($: EngineInterface, id: string): Promise<void> {
