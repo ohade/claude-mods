@@ -7,7 +7,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { Activity, Ledger, Pending, Turn } from '../types'
 import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore } from './kit'
-import type { On, StateKey } from './kit'
+import type { Engine, On, StateKey } from './kit'
 
 const OTHER = 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'
 type Snapshot = { session_id: string; turn_id: string | null; open: Array<{ id: number; head: string }>; response?: { turn_id: string; request_id: string } }
@@ -412,4 +412,357 @@ test('a save after a failed switch and a same-session resume still clears', asyn
   expect(switchRead.hold.fired, 'control: the second switch\'s owner read was held once').toBe(1)
   expect(servedLedger(switchRead.hold).session_id, 'control: the held owner read returned the ledger the save stamped').toBe(OTHER)
   expect(snapshots.filter(s => s.session_id === OTHER && s.turn_id === 'turn-a2'), 'A\'s new turn published under B').toEqual([])
+})
+
+// A save under a new session clears the previous owner's turn, activity and pending inputs only when the rows handoff
+// commits: a refused archive or a refused owner write leaves them as they were, so a later publish under A still carries them.
+const INPUT_OF_A = { id: 7, head: 'request of A', excerpt: 'request of A', textHash: 'c'.repeat(64), turnId: 'turn-a' }
+const workingActivity = (): Activity => ({ ...idle(), isWorking: true, mainTurnId: 'turn-a' })
+const previousOwnerState = (on: On, store: Parameters<typeof pluginStore>[3] = {}) => {
+  const state = {
+    ledger: atomStore<Ledger>(on, 'ledger', { ...EMPTY, session_id: SESSION, v: 1, nextQuestionId: 2,
+      questions: [{ id: 1, head: 'row of A', at: 1, turnId: 'turn-a', status: 'open' as const }] } as Ledger),
+    durability: atomStore<{ isUnsaved: boolean; reason: string; memorySession?: string }>(on, 'durability', { isUnsaved: false, reason: '', memorySession: SESSION }),
+    turn: atomStore<Turn>(on, 'turn', turnOfA()),
+    activity: atomStore<Activity>(on, 'activity', workingActivity()),
+    pending: atomStore<Pending>(on, 'pending', { inputs: [INPUT_OF_A], nextId: 8 }),
+  }
+  atomStore(on, 'scroll', { questions: null, steps: null })
+  blobPool(on)
+  pluginStore(on, {}, 4 * 1024 * 1024, store)
+  logs(on)
+  on('session.messages', () => ({ value: [] }))
+  on('classic.Stop', () => ({}))
+  return state
+}
+const checkpointUnder = ($: Engine) => $.tool.call({ tool: 'mcp__track__checkpoint', expected_session: OTHER } as never)
+const checkpointResult = (call: { result?: unknown }) => JSON.parse(String(call.result)) as { ok: boolean; reason?: string }
+
+test('a checkpoint whose archive is refused keeps the previous owner\'s turn and inputs', async ($, on) => {
+  let current = OTHER
+  const refusals = { count: 0 }
+  const state = previousOwnerState(on, { refuseSet: key => {
+    if (!key.startsWith(`r:${OTHER}:session-switch-`)) return undefined
+    refusals.count++
+    return 'archive refused'
+  } })
+  on('session.id', () => ({ value: current }))
+  const snapshots = recordSnapshots(on)
+  const saved = checkpointResult(await checkpointUnder($))
+  expect(refusals.count, 'control: the archive write was refused once').toBe(1)
+  expect(saved.ok, 'control: the checkpoint reported failure').toBe(false)
+  expect(state.ledger.value.session_id, 'the ledger still names A').toBe(SESSION)
+  expect(state.durability.value.memorySession, 'the memory owner is still A').toBe(SESSION)
+  expect(state.turn.value.currentId, 'A\'s turn is kept').toBe('turn-a')
+  expect(state.activity.value, 'A\'s activity is kept').toEqual(workingActivity())
+  expect(state.pending.value.inputs, 'A\'s pending input is kept').toEqual([INPUT_OF_A])
+  current = SESSION
+  await $.classic.Stop(stopPayload(SESSION))
+  expect(snapshots.at(-1), 'a later publish under A carries the turn and the input').toMatchObject({ session_id: SESSION, turn_id: 'turn-a', inputs: [{ id: 7 }] })
+})
+
+test('a ledger change during a save\'s clear puts the previous owner\'s state back', async ($, on) => {
+  const turnWrite = { fired: 0, onHeld: undefined as (() => void) | undefined, release: () => {} }
+  // The clear's first write is its turn write: hold it before it lands.
+  on('state.set', { plugin: 'track', key: ['turn'] }, async (_, e, next) => {
+    const heldWrite = turnWrite.onHeld
+    if (heldWrite !== undefined) {
+      turnWrite.onHeld = undefined
+      turnWrite.fired++
+      await new Promise<void>(resolve => { turnWrite.release = resolve; heldWrite() })
+    }
+    return next(e)
+  })
+  const state = previousOwnerState(on)
+  let current = OTHER
+  on('session.id', () => ({ value: current }))
+  const snapshots = recordSnapshots(on)
+  const writeHeld = new Promise<void>(resolve => { turnWrite.onHeld = resolve })
+  const first = checkpointUnder($)
+  await writeHeld
+  const turnAtHold = state.turn.value.currentId
+  // Another write changes A's ledger while the clear waits, so the owner write's stale check refuses.
+  state.ledger.value = { ...state.ledger.value, nextQuestionId: 3, questions: [...state.ledger.value.questions,
+    { id: 2, head: 'second row of A', at: 2, turnId: 'turn-a', status: 'open' as const }] }
+  state.ledger.version++
+  turnWrite.release()
+  const failed = checkpointResult(await first)
+  expect(turnWrite.fired, 'control: the clear\'s turn write was held once').toBe(1)
+  expect(turnAtHold, 'control: the turn was still A\'s while the write was held').toBe('turn-a')
+  expect(failed.ok, 'control: the first checkpoint failed').toBe(false)
+  expect(failed.reason, 'control: the stale ledger check refused the owner write').toContain('ledger changed during session switch')
+  expect(state.ledger.value.session_id, 'the ledger still names A').toBe(SESSION)
+  expect(state.durability.value.memorySession, 'the memory owner is still A').toBe(SESSION)
+  expect(state.turn.value.currentId, 'A\'s turn is put back').toBe('turn-a')
+  expect(state.turn.value, 'A\'s whole turn is put back, response receipt included').toEqual(turnOfA())
+  expect(state.activity.value, 'A\'s activity is put back').toEqual(workingActivity())
+  expect(state.pending.value.inputs, 'A\'s pending input is put back').toEqual([INPUT_OF_A])
+  current = SESSION
+  await $.classic.Stop(stopPayload(SESSION))
+  expect(snapshots.at(-1), 'a publish under A after the restore carries its response receipt').toMatchObject({ session_id: SESSION, turn_id: 'turn-a', response: { request_id: RESPONSE.request_id } })
+  current = OTHER
+  // With the ledger unchanged, the second save under B clears again and hands the rows over.
+  const second = checkpointResult(await checkpointUnder($))
+  expect(second.ok, 'control: the second checkpoint succeeded').toBe(true)
+  expect(snapshots.filter(s => s.session_id === OTHER && s.turn_id === 'turn-a'), 'A\'s turn published under B').toEqual([])
+  expect(state.turn.value.currentId, 'the second save cleared the turn').toBeNull()
+})
+
+// The ledger write committed and only the durability write was refused: the rows already belong to the new session, so the clear stays.
+test('a refused owner-state write after the ledger handoff keeps the clear', async ($, on) => {
+  const refusals = { count: 0 }
+  on('state.set', { plugin: 'track', key: ['durability'] }, (_, e, next) => {
+    if ((e.value as { memorySession?: string }).memorySession !== OTHER) return next(e)
+    refusals.count++
+    return { deny: 'owner state refused' }
+  })
+  const state = previousOwnerState(on)
+  on('session.id', () => ({ value: OTHER }))
+  const snapshots = recordSnapshots(on)
+  const saved = checkpointResult(await checkpointUnder($))
+  expect(refusals.count, 'control: the owner-state write was refused once').toBe(1)
+  expect(saved.ok, 'control: the checkpoint reported failure').toBe(false)
+  expect(state.ledger.value.session_id, 'the ledger write committed: it names the new session').toBe(OTHER)
+  expect(state.turn.value.currentId, 'A\'s turn stays cleared').toBeNull()
+  expect(state.pending.value.inputs, 'A\'s pending inputs stay cleared').toEqual([])
+  expectNoTurnOfAUnderOther(snapshots)
+})
+
+// A save's refused owner write puts the cleared state back only while no other ownership event has happened since the clear,
+// and it never hides the owner write's own error. The restore's writes are held or refused through these helpers.
+const holdSet = (on: On, key: 'turn' | 'activity', match: (value: unknown) => boolean) => {
+  const hold = { fired: 0, armed: undefined as (() => void) | undefined, release: () => {} }
+  on('state.set', { plugin: 'track', key: [key] }, async (_, e, next) => {
+    const armed = hold.armed
+    if (armed !== undefined && match(e.value)) {
+      hold.armed = undefined
+      hold.fired++
+      await new Promise<void>(resolve => { hold.release = resolve; armed() })
+    }
+    return next(e)
+  })
+  return { hold, arm: () => new Promise<void>(resolve => { hold.armed = resolve }) }
+}
+const addRowToLedgerOfA = (state: ReturnType<typeof previousOwnerState>) => {
+  state.ledger.value = { ...state.ledger.value, nextQuestionId: 3, questions: [...state.ledger.value.questions,
+    { id: 2, head: 'second row of A', at: 2, turnId: 'turn-a', status: 'open' as const }] }
+  state.ledger.version++
+}
+const isClearedTurn = (value: unknown) => (value as Turn).currentId === null
+const isTurnOfA = (value: unknown) => (value as Turn).currentId === 'turn-a'
+
+test('a switch during the restore keeps the clear', async ($, on) => {
+  const clearTurn = holdSet(on, 'turn', isClearedTurn)
+  const restoreTurn = holdSet(on, 'turn', isTurnOfA)
+  const switchActivity = holdSet(on, 'activity', value => (value as Activity).isWorking === false)
+  const state = previousOwnerState(on)
+  on('classic.SessionStart', () => ({}))
+  on('session.id', () => ({ value: OTHER }))
+  const snapshots = recordSnapshots(on)
+  // 1. The save's clear is held on its turn write, and A's ledger changes, so the owner write's stale check will refuse.
+  const clearHeld = clearTurn.arm()
+  const first = checkpointUnder($)
+  await clearHeld
+  addRowToLedgerOfA(state)
+  // 2. The clear finishes and the owner write fails; the restore's turn write is held.
+  const restoreHeld = restoreTurn.arm()
+  clearTurn.hold.release()
+  await restoreHeld
+  const clearsBefore = state.turn.writes.filter(isClearedTurn).length
+  // 3. A switch to B starts during that hold and stops on its own activity write, after clearing the turn.
+  const switchHeld = switchActivity.arm()
+  const resume = $.classic.SessionStart({ source: 'resume', session_id: OTHER } as never)
+  await switchHeld
+  const clearsAtSwitchHold = state.turn.writes.filter(isClearedTurn).length
+  restoreTurn.hold.release()
+  const failed = checkpointResult(await first)
+  switchActivity.hold.release()
+  await resume
+  expect(restoreTurn.hold.fired, 'control: the restore\'s turn write was held once').toBe(1)
+  expect(failed.ok, 'control: the first checkpoint failed').toBe(false)
+  expect(failed.reason, 'control: the stale ledger check refused the owner write').toContain('ledger changed during session switch')
+  expect(clearsAtSwitchHold - clearsBefore, 'control: the switch cleared the turn during the restore\'s hold').toBe(1)
+  expect(state.ledger.value.session_id, 'control: the switch handed the rows to B').toBe(OTHER)
+  expect(snapshots.filter(s => s.session_id === OTHER && s.turn_id === 'turn-a'), 'A\'s turn published under B').toEqual([])
+  expect(state.turn.value.currentId, 'the restore did not put A\'s turn back over the switch\'s clear').toBeNull()
+})
+
+test('a refused restore write keeps the original error and a later save still clears', async ($, on) => {
+  const clearTurn = holdSet(on, 'turn', isClearedTurn)
+  const refusals = { count: 0, armed: false }
+  on('state.set', { plugin: 'track', key: ['activity'] }, (_, e, next) => {
+    if (!refusals.armed || (e.value as Activity).isWorking !== true) return next(e)
+    refusals.armed = false
+    refusals.count++
+    return { deny: 'render in progress' }
+  })
+  const state = previousOwnerState(on)
+  on('session.id', () => ({ value: OTHER }))
+  const snapshots = recordSnapshots(on)
+  const clearHeld = clearTurn.arm()
+  const first = checkpointUnder($)
+  await clearHeld
+  addRowToLedgerOfA(state)
+  // The restore's activity write is refused, after its turn write landed.
+  refusals.armed = true
+  clearTurn.hold.release()
+  const failed = checkpointResult(await first)
+  const turnAfterFirst = state.turn.value.currentId
+  const second = checkpointResult(await checkpointUnder($))
+  expect(refusals.count, 'control: the restore\'s activity write was refused once').toBe(1)
+  expect(failed.ok, 'control: the first checkpoint failed').toBe(false)
+  expect(turnAfterFirst, 'control: the turn was restored before the refusal').toBe('turn-a')
+  expect(second.ok, 'control: the second checkpoint succeeded').toBe(true)
+  expect(failed.reason ?? '', 'the owner write\'s error is reported, not the restore\'s').toContain('ledger changed during session switch')
+  expect(snapshots.filter(s => s.session_id === OTHER && s.turn_id === 'turn-a'), 'A\'s turn published under B').toEqual([])
+})
+
+test('the restore\'s own publish carries the previous owner\'s restored turn', async ($, on) => {
+  const clearTurn = holdSet(on, 'turn', isClearedTurn)
+  const state = previousOwnerState(on)
+  let current = OTHER
+  on('session.id', () => ({ value: current }))
+  const snapshots = recordSnapshots(on)
+  const clearHeld = clearTurn.arm()
+  const first = checkpointUnder($)
+  await clearHeld
+  addRowToLedgerOfA(state)
+  // The session id answers A from here on, so the restore's publish passes the rows-owner check.
+  current = SESSION
+  clearTurn.hold.release()
+  const failed = checkpointResult(await first)
+  expect(clearTurn.hold.fired, 'control: the clear\'s turn write was held once').toBe(1)
+  expect(failed.ok, 'control: the checkpoint failed').toBe(false)
+  expect(state.turn.value.currentId, 'control: the turn was restored').toBe('turn-a')
+  expect(snapshots.at(-1), 'the restore\'s publish carries A\'s turn, receipt and input').toMatchObject({
+    session_id: SESSION, turn_id: 'turn-a', response: { request_id: RESPONSE.request_id }, inputs: [{ id: 7 }] })
+})
+
+// A same-session resume to A moves the epoch without clearing anything, so it does not end a restore of A's state: the restore stops
+// only when another clear has started since its own. Both cases hold the resume on its first ledger read, after its first epoch move.
+test('a same-session resume during the restore still puts the previous owner\'s state back', async ($, on) => {
+  const clearTurn = holdSet(on, 'turn', isClearedTurn)
+  const restoreRead = holdRead(on, 'turn', { beforeServing: true })
+  const resumeRead = holdRead(on, 'ledger', { beforeServing: true })
+  const state = previousOwnerState(on)
+  on('classic.SessionStart', () => ({}))
+  let current = OTHER
+  on('session.id', () => ({ value: current }))
+  const snapshots = recordSnapshots(on)
+  // 1. The save's clear is held on its turn write, and A's ledger changes, so the owner write's stale check will refuse.
+  const clearHeld = clearTurn.arm()
+  const first = checkpointUnder($)
+  await clearHeld
+  addRowToLedgerOfA(state)
+  // 2. The clear finishes and the owner write fails; the restore's first read, of the turn, is held.
+  const restoreHeld = restoreRead.arm()
+  clearTurn.hold.release()
+  await restoreHeld
+  // 3. A resume to A starts during that hold and is held on its first ledger read.
+  current = SESSION
+  const resumeHeld = resumeRead.arm()
+  const resume = $.classic.SessionStart({ source: 'resume', session_id: SESSION } as never)
+  await resumeHeld
+  restoreRead.hold.release()
+  const failed = checkpointResult(await first)
+  resumeRead.hold.release()
+  await resume
+  expect(failed.ok, 'control: the first checkpoint failed').toBe(false)
+  expect(failed.reason, 'control: the stale ledger check refused the owner write').toContain('ledger changed during session switch')
+  expect(restoreRead.hold.fired, 'control: the restore\'s turn read was held once').toBe(1)
+  expect(resumeRead.hold.fired, 'control: the resume\'s ledger read was held once').toBe(1)
+  expect(state.ledger.value.session_id, 'control: A still owns the rows').toBe(SESSION)
+  expect(state.durability.value.memorySession, 'control: the memory owner is still A').toBe(SESSION)
+  expect(state.turn.value, 'A\'s whole turn is put back, response receipt included').toEqual(turnOfA())
+  expect(state.activity.value, 'A\'s activity is put back').toEqual(workingActivity())
+  expect(state.pending.value.inputs, 'A\'s pending input is put back').toEqual([INPUT_OF_A])
+  await $.classic.Stop(stopPayload(SESSION))
+  expect(snapshots.at(-1), 'a publish under A carries the turn, the response receipt and the input').toMatchObject({
+    session_id: SESSION, turn_id: 'turn-a', response: { request_id: RESPONSE.request_id }, inputs: [{ id: 7 }] })
+})
+
+test('a same-session resume between restore writes restores all three', async ($, on) => {
+  const clearTurn = holdSet(on, 'turn', isClearedTurn)
+  const restoreTurn = holdSet(on, 'turn', isTurnOfA)
+  const resumeRead = holdRead(on, 'ledger', { beforeServing: true })
+  const state = previousOwnerState(on)
+  on('classic.SessionStart', () => ({}))
+  let current = OTHER
+  on('session.id', () => ({ value: current }))
+  const snapshots = recordSnapshots(on)
+  const clearHeld = clearTurn.arm()
+  const first = checkpointUnder($)
+  await clearHeld
+  addRowToLedgerOfA(state)
+  // The restore's turn write is held before it lands; the resume to A starts then, so the restore's activity and pending writes follow it.
+  const restoreHeld = restoreTurn.arm()
+  clearTurn.hold.release()
+  await restoreHeld
+  current = SESSION
+  const resumeHeld = resumeRead.arm()
+  const resume = $.classic.SessionStart({ source: 'resume', session_id: SESSION } as never)
+  await resumeHeld
+  restoreTurn.hold.release()
+  const failed = checkpointResult(await first)
+  resumeRead.hold.release()
+  await resume
+  expect(failed.ok, 'control: the first checkpoint failed').toBe(false)
+  expect(failed.reason, 'control: the stale ledger check refused the owner write').toContain('ledger changed during session switch')
+  expect(restoreTurn.hold.fired, 'control: the restore\'s turn write was held once').toBe(1)
+  expect(resumeRead.hold.fired, 'control: the resume\'s ledger read was held once').toBe(1)
+  expect(state.ledger.value.session_id, 'control: A still owns the rows').toBe(SESSION)
+  expect(state.turn.value, 'A\'s whole turn is restored').toEqual(turnOfA())
+  expect(state.activity.value, 'A\'s activity is restored with its turn').toEqual(workingActivity())
+  expect(state.pending.value.inputs, 'A\'s pending input is restored with its turn').toEqual([INPUT_OF_A])
+  await $.classic.Stop(stopPayload(SESSION))
+  expect(snapshots.at(-1), 'a publish under A carries the turn and the input').toMatchObject({ session_id: SESSION, turn_id: 'turn-a', inputs: [{ id: 7 }] })
+})
+
+// The save's catch resets the clear record only while it is still this save's clear. A switch to B that clears after the save's owner write
+// failed and before the catch's reset sets its own record, and a later save under B skips its second clear because of it.
+test('a switch that clears during the save\'s catch keeps its own clear record', async ($, on) => {
+  const clearTurn = holdSet(on, 'turn', isClearedTurn)
+  const ownerWriteRead = holdRead(on, 'ledger')
+  const catchRead = holdRead(on, 'ledger')
+  const lease: { leaseFailure?: string } = {}
+  const state = previousOwnerState(on, lease)
+  on('classic.SessionStart', () => ({}))
+  on('session.id', () => ({ value: OTHER }))
+  // 1. The save's clear is held on its turn write, and A's ledger changes, so the owner write's stale check will refuse.
+  const clearHeld = clearTurn.arm()
+  const first = checkpointUnder($)
+  await clearHeld
+  addRowToLedgerOfA(state)
+  // 2. The clear finishes; the owner write's ledger read is held, and then the catch's own ledger read.
+  const ownerWriteHeld = ownerWriteRead.arm()
+  clearTurn.hold.release()
+  await ownerWriteHeld
+  const catchHeld = catchRead.arm()
+  ownerWriteRead.hold.release()
+  await catchHeld
+  // 3. A switch to B starts during the catch's hold and finishes its clear; its writer lease is then refused.
+  const pendingWrites = state.pending.writes.length
+  lease.leaseFailure = 'lease helper unavailable'
+  const resume = $.classic.SessionStart({ source: 'resume', session_id: OTHER } as never)
+  await waitFor(() => state.pending.writes.length > pendingWrites)
+  await new Promise<void>(resolve => timers.setTimeout(resolve, 0))
+  catchRead.hold.release()
+  const failed = checkpointResult(await first)
+  await resume
+  const turnAfterSwitch = state.turn.value.currentId
+  const switchReason = state.durability.value.reason
+  // 4. B starts a turn of its own, and a second save under B must not clear it again: the switch's record is still standing.
+  state.turn.value = turnOf('turn-b')
+  lease.leaseFailure = undefined
+  const second = checkpointResult(await checkpointUnder($))
+  expect(ownerWriteRead.hold.fired, 'control: the owner write\'s ledger read was held once').toBe(1)
+  expect(catchRead.hold.fired, 'control: the catch\'s ledger read was held once').toBe(1)
+  expect(failed.ok, 'control: the first checkpoint failed').toBe(false)
+  expect(failed.reason, 'control: the stale ledger check refused the owner write').toContain('ledger changed during session switch')
+  expect(state.pending.writes.length, 'control: the switch cleared the pending inputs during the hold').toBeGreaterThan(pendingWrites)
+  expect(turnAfterSwitch, 'control: the restore left the switch\'s clear alone').toBeNull()
+  expect(switchReason, 'control: the switch failed after its clear').toContain('lease helper unavailable')
+  expect(second.ok, 'control: the second checkpoint succeeded').toBe(true)
+  expect(state.ledger.value.session_id, 'control: the second save handed the rows to B').toBe(OTHER)
+  expect(state.turn.value.currentId, 'B\'s own turn survives the second save').toBe('turn-b')
 })
