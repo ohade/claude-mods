@@ -261,7 +261,8 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
   let token: OwnerToken | undefined
   let provisional = false
   const slashPrompt = String(e.text ?? '').trim().startsWith('/')
-  if ((e as { agentId?: string }).agentId === undefined) {
+  const mainThread = (e as { agentId?: string }).agentId === undefined
+  if (mainThread) {
     // Every main-thread slash prompt is admitted read-only; the slash branch below drops the record once it knows
     // the command is not /track or built in, because a skill's command reaches the model and starts work.
     const owned = await ensureOwner($, { readOnly: slashPrompt })
@@ -282,7 +283,7 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
     $.ui.log('track: prompt input not recorded: session owner changed during the call.', { to: 'debug' })
     return next({ ...e, context: [...(e.context ?? []), 'track: session owner changed during the call; Track did not record this prompt.'] })
   }
-  const trimmed = (e as { agentId?: string }).agentId === undefined ? gateable(String(e.text ?? ''), e.origin?.kind) : undefined
+  const trimmed = mainThread ? gateable(String(e.text ?? ''), e.origin?.kind) : undefined
   // The user's own words: an injected doorbell is neither judged nor classified.
   const asked = trimmed === undefined ? undefined : withoutDoorbell(trimmed)
   const wording = asked !== undefined && looksLikeQuestion(asked)
@@ -369,18 +370,19 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
       if (slashPrompt) {
         // /track and the built-in commands reach no main-loop work: nothing rides on them, and a
         // withdrawn question waits for a prompt the model reads. A skill's slash command reaches the
-        // model and starts work, so it carries what a typed prompt carries.
+        // model and starts work, so it carries what a typed prompt carries. Only a main-thread prompt drops the
+        // record, since a subagent's activity does not describe the main turn.
         const name = /^\/([^\s]+)/.exec(e.text.trim())?.[1] ?? ''
         const isBuiltin = name === 'track' || (await $.command.list()).some(c => c.name === name && c.source === 'builtin')
         assertAdmitted()
         if (isBuiltin) return next(e)
-        noteSessionWork(token?.owner)
+        if (mainThread) noteSessionWork(token?.owner)
       }
       // Phase 2 D6: classic.Stop may not run on this host, so the command hook's inventory of the
       // finished turn's live tasks retires the rest at the next main prompt. Ids launched later stay.
       // After the builtin return: a builtin command reaches no model, so it would lose the line.
       const origin = e.origin?.kind
-      if ((e as { agentId?: string }).agentId === undefined && typeof token?.owner === 'string' && (origin === 'composer' || origin === 'plugin' || origin === 'task-notification')) {
+      if (mainThread && typeof token?.owner === 'string' && (origin === 'composer' || origin === 'plugin' || origin === 'task-notification')) {
         const live = await readStopInventory($, token.owner)
         if (live !== undefined) {
           let dropped = 0
@@ -394,9 +396,9 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
         }
       }
       const lines: string[] = [...(needsSteps ? [STEPS_LINE] : []), ...(followUpLine !== undefined ? [followUpLine] : [])]
-      if ((typed || fromPlugin || e.origin?.kind === 'task-notification') && (e as { agentId?: string }).agentId === undefined) await remindFinishedTurn($, assertAdmitted)
+      if ((typed || fromPlugin || e.origin?.kind === 'task-notification') && mainThread) await remindFinishedTurn($, assertAdmitted)
       const reminder = (await read($, turn)).stepReminder
-      if ((typed || fromPlugin) && (e as { agentId?: string }).agentId === undefined && reminder !== undefined) {
+      if ((typed || fromPlugin) && mainThread && reminder !== undefined) {
         lines.push(reminder)
         await update($, turn, current => {
           assertAdmitted()
@@ -404,7 +406,7 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
         })
       }
       const resultReminder = (await read($, turn)).resultReminder
-      if ((typed || fromPlugin) && (e as { agentId?: string }).agentId === undefined && resultReminder !== undefined) {
+      if ((typed || fromPlugin) && mainThread && resultReminder !== undefined) {
         const text = missingResultText((await read($, ledger)).steps, resultReminder.ids)
         if (text !== undefined) lines.push(text)
         await update($, turn, current => {
