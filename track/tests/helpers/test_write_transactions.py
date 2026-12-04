@@ -40,6 +40,9 @@ SAFE_PASSWD_WRAPPER = (
     "pwd.getpwuid=lambda uid: SimpleNamespace(pw_dir=fixture_home); "
     "sys.argv=sys.argv[2:]; runpy.run_path(helper,run_name='__main__')"
 )
+# FIXTURE: the helper's parent is this intermediate process, not the test, as for a helper that a
+# second Claude window started.
+OTHER_PARENT_WRAPPER = "import subprocess,sys; sys.exit(subprocess.call(sys.argv[1:]))"
 
 
 class OwnedHelper:
@@ -175,13 +178,16 @@ class TransactionFixture(unittest.TestCase):
             child.stop()
 
     def spawn(self, mode=None, *, session=None, token=None, environment=None,
-              helper=HELPER, arguments=None, safe_missing_home=False):
+              helper=HELPER, arguments=None, safe_missing_home=False,
+              under_other_parent=False):
         child_arguments = ([mode, session or self.session, token or self.token]
                            if arguments is None else list(arguments))
         command = [sys.executable, str(helper), *child_arguments]
         if safe_missing_home:
             command = [sys.executable, "-c", SAFE_PASSWD_WRAPPER,
                        str(self.home), str(helper), *child_arguments]
+        if under_other_parent:
+            command = [sys.executable, "-c", OTHER_PARENT_WRAPPER, *command]
         child = OwnedHelper(command, environment or self.environment, self.cwd)
         self.children.append(child)
         return child
@@ -389,7 +395,7 @@ class DurableTransactionTests(TransactionFixture):
             "ok": True, "protocol": 2, "mode": "lease", "token": self.token,
         })
         self.assertEqual(json.loads((self.locks / (self.session + ".lock")).read_bytes()),
-                         {"protocol": 2, "token": self.token})
+                         {"protocol": 2, "token": self.token, "owner": os.getpid()})
         self.assert_marker(writer, grant)
 
     def test_exact_nonce_completes_and_preserves_unrelated_file(self):
@@ -671,11 +677,56 @@ class LeaseProtocolTests(TransactionFixture):
         # on either side would drop every prompt there again (tests/second-window-rewind.test.tsx).
         reason = "another loaded Track instance owns this session"
         self.start_success("lease")
-        receipt = self.spawn("lease", token="other-" + uuid.uuid4().hex).read_record()
+        receipt = self.spawn("lease", token="other-" + uuid.uuid4().hex,
+                             under_other_parent=True).read_record()
         self.assertIs(receipt.get("ok"), False, receipt)
         self.assertEqual(receipt.get("reason"), reason)
         client = (HELPER.parent / "writer-lock.ts").read_text(encoding="utf-8")
         self.assertIn(f"LEASE_HELD_REASON = '{reason}'", client)
+
+    def test_second_lease_under_the_same_owner_process_reports_its_earlier_instance(self):
+        # After a hot reload the new module's helper and the old module's helper share one Claude
+        # process as parent. hooks/writer-lock.ts shows no other-window notice on this refusal.
+        reason = "an earlier Track instance in this Claude process still holds this session"
+        self.start_success("lease")
+        receipt = self.spawn("lease", token="reloaded-" + uuid.uuid4().hex).read_record()
+        self.assertIs(receipt.get("ok"), False, receipt)
+        self.assertEqual(receipt.get("reason"), reason)
+        client = (HELPER.parent / "writer-lock.ts").read_text(encoding="utf-8")
+        self.assertIn(f"LEASE_RELOAD_REASON = '{reason}'", client)
+
+    def test_lease_record_names_its_owner_process_and_still_authorizes_writes(self):
+        self.start_success("lease")
+        record = json.loads((self.locks / f"{self.session}.lock").read_text(encoding="ascii"))
+        self.assertEqual(record, {"protocol": 2, "token": self.token, "owner": os.getpid()})
+        self.start_success("write")
+
+    def rewrite_lease_record(self, record):
+        # FIXTURE: the live lease keeps its flock; only the record it wrote changes, as an older
+        # helper's record or a malformed one would read.
+        with (self.locks / f"{self.session}.lock").open("r+b") as lock:
+            lock.truncate(0)
+            lock.write(json.dumps(record, separators=(",", ":")).encode("ascii"))
+
+    def test_lease_record_without_an_owner_still_authorizes_writes(self):
+        # A lease helper started before the owner field existed keeps running across a deploy,
+        # and the new write helper must still accept its record.
+        self.start_success("lease")
+        self.rewrite_lease_record({"protocol": 2, "token": self.token})
+        self.start_success("write")
+
+    def test_lease_record_with_a_malformed_owner_or_an_extra_key_is_refused(self):
+        self.start_success("lease")
+        for record in ({"protocol": 2, "token": self.token, "owner": str(os.getpid())},
+                       {"protocol": 2, "token": self.token, "owner": True},
+                       {"protocol": 2, "token": self.token, "owner": None},
+                       {"protocol": 2, "token": self.token, "owner": os.getpid(), "extra": 1}):
+            with self.subTest(record=record):
+                self.rewrite_lease_record(record)
+                receipt = self.spawn("write").read_record()
+                self.assertIs(receipt.get("ok"), False, receipt)
+                self.assertEqual(receipt.get("reason"), "session writer protocol is not supported")
+        self.assertFalse(list((self.locks / "tx").glob("*.json")))
 
     def test_legacy_lease_does_not_authorize_protocol2_write(self):
         environment = dict(self.environment)

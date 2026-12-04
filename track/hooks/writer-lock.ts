@@ -15,7 +15,12 @@ const RECEIPT_MS = { lease: 5000, write: 17000, guard: 1000 } as const
 // write_transactions.py (protocol 2) refuses a lease with this reason while another live process
 // holds the session lock past its 3 s wait.
 export const LEASE_HELD_REASON = 'another loaded Track instance owns this session'
+// It refuses with this reason when the holder runs in this same Claude process: the module instance
+// a hot reload replaced, whose helper exits shortly after it.
+export const LEASE_RELOAD_REASON = 'an earlier Track instance in this Claude process still holds this session'
 export class LeaseHeldElsewhere extends Error {}
+// This window's own earlier instance holds the lease, so no other-window notice applies.
+export class LeaseHeldByReload extends LeaseHeldElsewhere {}
 export const guardStates = new WeakMap<LockStream, 'live' | 'closed'>()
 export const writeGrants = new WeakMap<LockStream, WriteGrant>()
 export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 'guard', session: string): Promise<LockStream> {
@@ -47,6 +52,7 @@ export async function acquireLock($: EngineInterface, mode: 'lease' | 'write' | 
     })
     const receipt = await Promise.race([reading, expired])
     if (mode === 'lease' && receipt?.ok === false && receipt.reason === LEASE_HELD_REASON) throw new LeaseHeldElsewhere(LEASE_HELD_REASON)
+    if (mode === 'lease' && receipt?.ok === false && receipt.reason === LEASE_RELOAD_REASON) throw new LeaseHeldByReload(LEASE_RELOAD_REASON)
     if (receipt?.ok !== true || receipt.protocol !== 2 || receipt.token !== writer.token || receipt.mode !== mode) throw new Error(receipt?.reason ?? 'writer lock receipt is incompatible')
     if (mode === 'write') {
       const transaction = receipt.transaction
@@ -148,19 +154,14 @@ export async function ensureWriter($: EngineInterface, session: string): Promise
   writer.lease = null
   writer.session = ''
   if (previous !== null) await closeLock(previous)
-  const until = heldElsewhereUntil.get(session)
-  if (until !== undefined && ((await clockNow($)) ?? Infinity) < until) throw new LeaseHeldElsewhere(LEASE_HELD_REASON)
+  await replayRememberedRefusal($, session)
   let lease: LockStream
   try { lease = await acquireLock($, 'lease', session) }
   catch (error) {
-    if (error instanceof LeaseHeldElsewhere) {
-      const now = await clockNow($)
-      if (now !== undefined) heldElsewhereUntil.set(session, now + HELD_ELSEWHERE_MS)
-      await markShared($, session)
-    }
+    if (error instanceof LeaseHeldElsewhere) await rememberAndReportRefusal($, session, error)
     throw error
   }
-  heldElsewhereUntil.delete(session)
+  heldElsewhere.delete(session)
   writer.lease = lease
   writer.session = session
   // The helper owns the flock for the lifetime of this stream. An exited
@@ -190,12 +191,29 @@ export async function ensureWriter($: EngineInterface, session: string): Promise
 // Declared after ensureWriter: tests/helpers/check_cwd_spawn.ts compiles closeLock through
 // acquireLock without the engine, so no atom may sit between them.
 // A refused lease is remembered for 30 s per session. While the other window stays open, each
-// later prompt or save here would otherwise wait 3 s for the same refusal.
+// later prompt or save here would otherwise wait 3 s for the same refusal. A refusal by this
+// process's earlier instance is remembered for 5 s only: that helper exits soon after the reload.
 const HELD_ELSEWHERE_MS = 30_000
-const heldElsewhereUntil = new Map<string, number>()
+const HELD_BY_RELOAD_MS = 5_000
+const heldElsewhere = new Map<string, { until: number; byReload: boolean }>()
 // Where no clock answers (a unit test without a mock clock), nothing is remembered.
 async function clockNow($: EngineInterface): Promise<number | undefined> {
   try { return await $.clock.now() } catch { return undefined }
+}
+// While a refusal is remembered for this session, throws it again without asking the helper.
+async function replayRememberedRefusal($: EngineInterface, session: string): Promise<void> {
+  const held = heldElsewhere.get(session)
+  if (held === undefined || ((await clockNow($)) ?? Infinity) >= held.until) return
+  throw held.byReload ? new LeaseHeldByReload(LEASE_RELOAD_REASON) : new LeaseHeldElsewhere(LEASE_HELD_REASON)
+}
+// Remembers a refused lease; another window's refusal also shows the other-window notice once.
+async function rememberAndReportRefusal($: EngineInterface, session: string, refusal: LeaseHeldElsewhere): Promise<void> {
+  const byReload = refusal instanceof LeaseHeldByReload
+  const now = await clockNow($)
+  if (now !== undefined) heldElsewhere.set(session, { until: now + (byReload ? HELD_BY_RELOAD_MS : HELD_ELSEWHERE_MS), byReload })
+  if (!byReload) return markShared($, session)
+  noteEvent($, 'writer.lease_held_by_reload')
+  $.ui.log('track: an earlier Track instance in this Claude process still holds the save lock; saves retry in 5 s', { to: 'debug' })
 }
 
 // Sessions whose other-window notice was shown (PluginState['track']['shared']).

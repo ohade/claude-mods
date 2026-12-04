@@ -30,6 +30,10 @@ class TransactionError(RuntimeError):
     """A controlled refusal, safe to send over the helper protocol."""
 
 
+class LockBusy(TransactionError):
+    """Another live process still held the lock when the wait ended."""
+
+
 class IdentityError(RuntimeError):
     """A normalized reason why native process identity is unavailable."""
 
@@ -242,25 +246,33 @@ def acquire_lock(descriptor, busy_reason, parent, disconnected, seconds=3):
             return
         except BlockingIOError:
             if time.monotonic() >= deadline:
-                raise TransactionError(busy_reason)
+                raise LockBusy(busy_reason)
             time.sleep(0.01)
+
+
+def read_lease_record(descriptor):
+    """The record the lease holder wrote, or None when it is unreadable or not an object."""
+    try:
+        data = os.pread(descriptor, 4097, 0)
+        record = json.loads(data) if len(data) <= 4096 else None
+    except (ValueError, UnicodeDecodeError, OSError):
+        return None
+    return record if isinstance(record, dict) else None
 
 
 def lease_failure(descriptor, token):
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        try:
-            data = os.pread(descriptor, 4097, 0)
-            owner = json.loads(data) if len(data) <= 4096 else None
-        except (ValueError, UnicodeDecodeError, OSError):
+        record = read_lease_record(descriptor)
+        if record is None:
             return "session writer identity is unknown"
-        if not isinstance(owner, dict):
-            return "session writer identity is unknown"
-        if owner.get("token") != token:
+        if record.get("token") != token:
             return "session writer identity does not match"
-        if (type(owner.get("protocol")) is not int or owner["protocol"] != 2
-                or set(owner) != {"protocol", "token"}):
+        # A lease written before the owner field existed stays valid across a deploy.
+        if (type(record.get("protocol")) is not int or record["protocol"] != 2
+                or set(record) - {"owner"} != {"protocol", "token"}
+                or type(record.get("owner", 0)) is not int):
             return "session writer protocol is not supported"
         return None
     else:
@@ -284,13 +296,31 @@ def write_all(descriptor, data):
         remaining = remaining[written:]
 
 
+# hooks/writer-lock.ts matches both refusal reasons exactly.
+LEASE_HELD_REASON = "another loaded Track instance owns this session"
+LEASE_RELOAD_REASON = "an earlier Track instance in this Claude process still holds this session"
+
+
+def lease_holder_reason(descriptor, parent):
+    # The record names the last lease writer, which exits when its parent changes, so a record
+    # naming this helper's parent comes from this Claude process: usually the module instance a
+    # hot reload replaced. A guard holds the flock without writing a record, so it can also be a
+    # short guard holding the lock after this process's own lease ended. Both end soon.
+    holder = read_lease_record(descriptor)
+    if holder is not None and type(holder.get("owner")) is int and holder["owner"] == parent:
+        return LEASE_RELOAD_REASON
+    return LEASE_HELD_REASON
+
+
 def run_lease(directory, name, descriptor, token, parent, disconnected):
-    acquire_lock(descriptor, "another loaded Track instance owns this session",
-                 parent, disconnected)
+    try:
+        acquire_lock(descriptor, LEASE_HELD_REASON, parent, disconnected)
+    except LockBusy as busy:
+        raise TransactionError(lease_holder_reason(descriptor, parent)) from busy
     revalidate_leaf(directory, name, descriptor)
     os.ftruncate(descriptor, 0)
     os.lseek(descriptor, 0, os.SEEK_SET)
-    write_all(descriptor, json.dumps({"protocol": 2, "token": token},
+    write_all(descriptor, json.dumps({"protocol": 2, "token": token, "owner": parent},
                                      separators=(",", ":")).encode("ascii"))
     emit("lease", token)
     retain_lock(parent, disconnected)
