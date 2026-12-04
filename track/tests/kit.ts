@@ -13,6 +13,7 @@ export type StateKey = keyof PluginState['track']
 // every other subtle member is forwarded to the real object.
 const digestsInFlight = new Set<Promise<unknown>>()
 const SETTLE_WORK_ROUNDS = 50
+const SETTLE_UNTIL_ROUNDS = 5
 const realSubtle = crypto.subtle
 const underlyingDigest = realSubtle.digest.bind(realSubtle)
 const trackedDigest = (...args: Parameters<typeof underlyingDigest>) => {
@@ -43,6 +44,11 @@ export const settleWork = async (clock: { settle: () => Promise<void> }) => {
     await Promise.allSettled([...digestsInFlight])
   }
   throw new Error(`settleWork: crypto.subtle.digest work still in flight after ${SETTLE_WORK_ROUNDS} rounds`)
+}
+
+// settleWork until isDone(), at most SETTLE_UNTIL_ROUNDS times: the runtime's settle can return before the engine finished delivering a call.
+export const settleUntil = async (clock: { settle: () => Promise<void> }, isDone: () => boolean) => {
+  for (let round = 0; round < SETTLE_UNTIL_ROUNDS && !isDone(); round++) await settleWork(clock)
 }
 
 export const SESSION = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
