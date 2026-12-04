@@ -3,7 +3,7 @@
 // memory and its blob pool models blob-fs.py; neither proves host atomicity, file modes (0600) or LIVE use.
 import { expect, mock, test } from 'claude-code/testing'
 import { describeCheckpoint } from '../hooks/checkpoint'
-import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore } from './kit'
+import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, settleWork } from './kit'
 import type { Engine, LockGrant, On } from './kit'
 
 const CONFIG = '/fixture/config'
@@ -54,11 +54,11 @@ const checkpoint = async ($: Engine) =>
 const drive = async <T,>(f: Fixture, call: Promise<T>): Promise<T> => {
   let finished = false
   void call.then(() => { finished = true }, () => { finished = true })
-  await f.clock.settle()
+  await settleWork(f.clock)
   if (!finished) await f.clock.advance(DRIVE_MS)
   if (!finished) {
     f.locks.deadman()
-    await f.clock.settle()
+    await settleWork(f.clock)
   }
   return call
 }
