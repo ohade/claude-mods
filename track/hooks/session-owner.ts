@@ -5,7 +5,7 @@ import { checkpointFailure } from './checkpoint'
 import type { Checkpoint } from './checkpoint'
 import { LOADED_IDENTITY, EMPTY_LEDGER, IDLE, reason, ringOwner, noteEvent, ownership, OwnerChanged, updateLedger, eventRing, gateCache, configDir } from './track-state'
 import type { OwnerToken, Owned } from './track-state'
-import { saveLedger, resumeOwned, clearForNewOwner } from './ledger-store'
+import { saveLedger, resumeOwned, clearForNewOwner, noteSessionWork } from './ledger-store'
 import { MAX_INPUTS } from './prompt-intake'
 import type { DiagnosePorts } from './diagnose-flow'
 import { FRESHNESS_KINDS, INPUT_CLAIM_KIND, claimName, inputClaimTurn } from './turn-guidance'
@@ -190,6 +190,7 @@ export async function ensureOwner($: EngineInterface): Promise<Owned> {
   const owner = (await read($, ledger)).session_id ?? (await read($, durability)).memorySession
   if (ownership.running === undefined && (owner === undefined || owner === id)) {
     ringOwner.id = id
+    noteSessionWork(id)
     return { ok: true, token: { owner: id, epoch: ownership.epoch } }
   }
   try { await switchOwner($, id) }

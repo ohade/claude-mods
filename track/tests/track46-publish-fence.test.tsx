@@ -766,3 +766,168 @@ test('a switch that clears during the save\'s catch keeps its own clear record',
   expect(state.ledger.value.session_id, 'control: the second save handed the rows to B').toBe(OTHER)
   expect(state.turn.value.currentId, 'B\'s own turn survives the second save').toBe('turn-b')
 })
+
+// The save's clear runs inside the recovery path: it commits the turn before its activity and pending writes, so a refused write
+// there puts back what the clear already took, with the original error reported. A save under another session cleared nothing of A's.
+for (const refused of ['activity', 'pending'] as const) {
+  test(`a refused ${refused} write during a save's clear keeps the previous owner's turn`, async ($, on) => {
+    const refusals = { count: 0 }
+    on('state.set', { plugin: 'track', key: [refused] }, (_, e, next) => {
+      const isCleared = refused === 'activity' ? (e.value as Activity).isWorking === false : (e.value as Pending).inputs.length === 0
+      if (!isCleared || refusals.count > 0) return next(e)
+      refusals.count++
+      return { deny: `${refused} write refused` }
+    })
+    const state = previousOwnerState(on)
+    let current = OTHER
+    on('session.id', () => ({ value: current }))
+    const snapshots = recordSnapshots(on)
+    const saved = checkpointResult(await checkpointUnder($))
+    expect(refusals.count, `control: the clear's ${refused} write was refused once`).toBe(1)
+    expect(saved.ok, 'control: the checkpoint reported failure').toBe(false)
+    expect(saved.reason ?? '', 'control: the checkpoint reports the refusal').toContain(`${refused} write refused`)
+    expect(state.ledger.value.session_id, 'the ledger still names A').toBe(SESSION)
+    expect(state.durability.value.memorySession, 'the memory owner is still A').toBe(SESSION)
+    expect(state.turn.value, 'A\'s whole turn is kept, response receipt included').toEqual(turnOfA())
+    expect(state.activity.value, 'A\'s activity is kept').toEqual(workingActivity())
+    expect(state.pending.value.inputs, 'A\'s pending input is kept').toEqual([INPUT_OF_A])
+    current = SESSION
+    await $.classic.Stop(stopPayload(SESSION))
+    expect(snapshots.at(-1), 'a later publish under A carries the turn, the receipt and the input').toMatchObject({
+      session_id: SESSION, turn_id: 'turn-a', response: { request_id: RESPONSE.request_id }, inputs: [{ id: 7 }] })
+  })
+}
+
+// A failed switch to B leaves its clear record. New work by A (a prompt through ensureOwner's fast path, or a main-thread turn.start)
+// moves no epoch, so it must drop the record itself: the next save under B then clears instead of publishing A's new work as B's.
+type SnapshotWithInputs = Snapshot & { inputs?: Array<{ id: number }> }
+const saveUnderOtherAfterWorkOfA = async ($: Engine, on: On, work: () => Promise<void>) => {
+  const lease: { leaseFailure?: string } = { leaseFailure: 'lease helper unavailable' }
+  const state = previousOwnerState(on, lease)
+  let current = OTHER
+  on('session.id', () => ({ value: current }))
+  on('classic.SessionStart', () => ({}))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const snapshots = recordSnapshots(on)
+  // 1. The switch to B clears, then its writer lease is refused: the clear record names B at the epoch it left.
+  await $.classic.SessionStart({ source: 'resume', session_id: OTHER } as never)
+  const failedSwitch = state.durability.value.reason
+  const turnAfterFailedSwitch = state.turn.value.currentId
+  // 2. A is the session again and does new work.
+  current = SESSION
+  lease.leaseFailure = undefined
+  await work()
+  const turnAfterWork = state.turn.value.currentId
+  const inputsAfterWork = state.pending.value.inputs.length
+  // 3. A tokenless save under B.
+  current = OTHER
+  const saved = checkpointResult(await checkpointUnder($))
+  expect(failedSwitch, 'control: the switch to B failed').toContain('lease helper unavailable')
+  expect(turnAfterFailedSwitch, 'control: the failed switch cleared the turn').toBeNull()
+  expect(saved.ok, 'control: the save under B succeeded').toBe(true)
+  expect(state.ledger.value.session_id, 'control: the save handed the rows to B').toBe(OTHER)
+  expect(snapshots.filter((s: SnapshotWithInputs) => s.session_id === OTHER && (s.turn_id === 'turn-a2' || (s.inputs ?? []).length > 0)), 'A\'s new work published under B').toEqual([])
+  expect(state.turn.value.currentId, 'the save cleared A\'s new turn').toBeNull()
+  expect(state.pending.value.inputs, 'the save cleared A\'s new input').toEqual([])
+  return { turnAfterWork, inputsAfterWork }
+}
+
+test('a prompt from the previous owner after a failed switch makes a later save clear', async ($, on) => {
+  const seen = await saveUnderOtherAfterWorkOfA($, on, async () => {
+    await $.prompt.submit({ text: 'Why is this duplicated?', origin: { kind: 'composer' } } as never)
+  })
+  expect(seen.inputsAfterWork, 'control: A\'s prompt was admitted').toBe(1)
+})
+
+test('a turn started by the previous owner after a failed switch makes a later save clear', async ($, on) => {
+  const seen = await saveUnderOtherAfterWorkOfA($, on, async () => {
+    await $.turn.start({ text: 'next', turnId: 'turn-a2' } as never)
+  })
+  expect(seen.turnAfterWork, 'control: A\'s turn started').toBe('turn-a2')
+})
+
+// The restore writes back only the atoms the clear reached, so a refused atom's compare-and-set callback, which already captured A's value, never
+// writes it back over a value another writer set while the catch awaits. One variant per atom: the clear's write of that atom is refused, the
+// atom is set to its cleared value during the catch's ledger read (as another writer would), and the restore must leave it as the gap set it.
+// Removing one atom's `if (cleared.wrote.X)` guard fails that atom's variant only.
+type OwnerState = ReturnType<typeof previousOwnerState>
+const CLEARED_TURN = { currentId: null, gatedTurnId: null }
+const GAP_CASES = {
+  turn: {
+    isCleared: isClearedTurn,
+    setGap: (state: OwnerState) => { state.turn.value = CLEARED_TURN as Turn },
+    atEnd: (state: OwnerState): unknown => state.turn.value,
+    gap: CLEARED_TURN as unknown,
+    // The clear stopped at its first write, so nothing else was touched.
+    expectClearReach: (state: OwnerState) => {
+      expect(state.activity.value, 'control: the clear never reached the activity').toEqual(workingActivity())
+      expect(state.pending.value.inputs, 'control: the clear never reached the pending inputs').toEqual([INPUT_OF_A])
+    },
+  },
+  activity: {
+    isCleared: (value: unknown) => (value as Activity).isWorking === false,
+    setGap: (state: OwnerState) => { state.activity.value = idle() },
+    atEnd: (state: OwnerState): unknown => state.activity.value,
+    gap: idle() as unknown,
+    expectClearReach: (state: OwnerState) => expect(state.turn.value, 'control: the turn the clear wrote is restored').toEqual(turnOfA()),
+  },
+  pending: {
+    isCleared: (value: unknown) => (value as Pending).inputs.length === 0,
+    setGap: (state: OwnerState) => { state.pending.value = { ...state.pending.value, inputs: [] } },
+    atEnd: (state: OwnerState): unknown => state.pending.value.inputs,
+    gap: [] as unknown,
+    expectClearReach: (state: OwnerState) => expect(state.turn.value, 'control: the turn the clear wrote is restored').toEqual(turnOfA()),
+  },
+}
+for (const atom of ['turn', 'activity', 'pending'] as const) {
+  const gapCase = GAP_CASES[atom]
+  test(`a refused ${atom} clear write never restores over a value set during the gap`, async ($, on) => {
+    const gate = holdRead(on, 'ledger')
+    let onRefused!: (armed: Promise<void>) => void
+    const refused = new Promise<Promise<void>>(resolve => { onRefused = resolve })
+    const refusals = { count: 0 }
+    on('state.set', { plugin: 'track', key: [atom] }, (_, e, next) => {
+      if (!gapCase.isCleared(e.value) || refusals.count > 0) return next(e)
+      refusals.count++
+      onRefused(gate.arm())
+      return { deny: `${atom} write refused` }
+    })
+    const state = previousOwnerState(on)
+    on('session.id', () => ({ value: OTHER }))
+    let settled = false
+    const run = checkpointUnder($)
+    void run.then(() => { settled = true }, () => { settled = true })
+    await (await refused)
+    gapCase.setGap(state)
+    const settledWhenSet = settled
+    gate.hold.release()
+    const saved = checkpointResult(await run)
+    expect(refusals.count, `control: the clear's ${atom} write was refused once`).toBe(1)
+    expect(settledWhenSet, 'control: the checkpoint had not settled when the gap value was set').toBe(false)
+    expect(saved.ok, 'control: the checkpoint reported failure').toBe(false)
+    expect(saved.reason ?? '', 'control: the checkpoint reports the refusal').toContain(`${atom} write refused`)
+    gapCase.expectClearReach(state)
+    expect(gapCase.atEnd(state), `the ${atom} value set during the gap is not written back over`).toEqual(gapCase.gap)
+  })
+}
+
+// The record's own session keeps its turn: B's real main-thread turn.start must not drop the record B's failed switch left, or B's own save clears B's turn.
+test('the record\'s own session keeps its turn through a real turn.start', async ($, on) => {
+  const lease: { leaseFailure?: string } = { leaseFailure: 'lease helper unavailable' }
+  const state = previousOwnerState(on, lease)
+  on('session.id', () => ({ value: OTHER }))
+  on('classic.SessionStart', () => ({}))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  await $.classic.SessionStart({ source: 'resume', session_id: OTHER } as never)
+  const failedSwitch = state.durability.value.reason
+  lease.leaseFailure = undefined
+  await $.turn.start({ text: 'b', turnId: 'turn-b' } as never)
+  const turnAfterStart = state.turn.value.currentId
+  const saved = checkpointResult(await checkpointUnder($))
+  expect(failedSwitch, 'control: the switch to B failed on the lease').toContain('lease helper unavailable')
+  expect(turnAfterStart, 'control: turn.start ran on the main thread with turn-b').toBe('turn-b')
+  expect(saved.ok, 'control: the save under B succeeded').toBe(true)
+  expect(state.ledger.value.session_id, 'control: the save handed the rows to B').toBe(OTHER)
+  expect(state.turn.value.currentId, 'B\'s own turn survives its own save').toBe('turn-b')
+})
