@@ -3,7 +3,7 @@
 // and fsync. No LIVE SDK cancellation, unload or power-loss proof.
 import { expect, mock, test } from 'claude-code/testing'
 import { checksumOf, describeCheckpoint } from '../hooks/checkpoint'
-import { EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, logs, pluginStore, seenOf, settleWork, trackCommand, writerLocks } from './kit'
+import { EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, logs, pluginStore, seenOf, settleUntil, settleWork, trackCommand, writerLocks } from './kit'
 import type { Engine, GrantFault, LockAck, LockGrant, On, WriterLockOptions } from './kit'
 
 const CONFIG = '/fixture/config'
@@ -120,8 +120,9 @@ const command = async ($: Engine, args: string) => (await trackCommand($, args))
 const drive = async <T,>(f: Fixture, call: Promise<T>): Promise<T> => {
   let finished = false
   void call.then(() => { finished = true }, () => { finished = true })
-  await settleWork(f.clock)
+  await settleUntil(f.clock, () => finished)
   if (!finished) await f.clock.advance(DRIVE_MS)
+  await settleUntil(f.clock, () => finished)
   if (!finished) {
     f.locks.deadman()
     await settleWork(f.clock)
@@ -131,11 +132,12 @@ const drive = async <T,>(f: Fixture, call: Promise<T>): Promise<T> => {
 // Ends with every write grant closed, on the same bounded schedule as drive.
 const closeAll = async (f: Fixture) => {
   const open = () => f.locks.grants.some(grant => !f.locks.timeline.includes(`close:${grant.id}`))
-  await f.clock.settle()
+  await settleUntil(f.clock, () => !open())
   if (open()) await f.clock.advance(DRIVE_MS)
+  await settleUntil(f.clock, () => !open())
   if (open()) {
     f.locks.deadman()
-    await f.clock.settle()
+    await settleWork(f.clock)
   }
 }
 const unconfirmed = (lines: readonly string[]) => lines.filter(line => line.includes(UNCONFIRMED))
