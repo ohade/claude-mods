@@ -60,6 +60,7 @@ export async function publishGate($: EngineInterface, token?: OwnerToken): Promi
     assertOwner(token)
     const t = await read($, turn)
     turnId = t.currentId
+    const memoryOwner = (await read($, durability)).memorySession
     const l = await read($, ledger)
     const open = l.questions.filter(q => q.cleared !== true && q.status === 'open' && q.turnId === t.currentId)
     const fresh = t.freshness?.turnId === t.currentId ? t.freshness : undefined
@@ -98,6 +99,10 @@ export async function publishGate($: EngineInterface, token?: OwnerToken): Promi
       `track: Register "${truncate(inputs[index]!.excerpt, 40)}" with ${TRACK_QUESTION}, source_text = its first line.`)
     assertOwner(token, l)
     if (token?.owner !== undefined && snapshot.session_id !== token.owner) throw new OwnerChanged()
+    // A snapshot is never published under a session that does not own the rows it was built from, token or not.
+    // Memory is read before the ledger: a switch writes the ledger first and `memorySession` second.
+    const rowsOwner = l.session_id ?? memoryOwner
+    if (typeof rowsOwner === 'string' && snapshot.session_id !== rowsOwner) throw new OwnerChanged()
     ringOwner.id = snapshot.session_id
     await $.env.set('TRACK_GATE_SNAPSHOT', JSON.stringify(snapshot))
     gateCache.last = { session_id: snapshot.session_id, gate: { open_count: snapshot.open.length, input_count: snapshot.inputs.length,

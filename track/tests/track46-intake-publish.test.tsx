@@ -157,6 +157,97 @@ test('an owner change during intake publishes nothing and records no snapshot fa
   expect(lines.filter(line => line.includes('Stop snapshot not published'))).toEqual([])
 })
 
+// A transient identity failure leaves intake provisional: `token` is undefined, so the `finally` publish
+// resolves its session again and must not stamp rows it does not own with it.
+const OTHER = 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'
+const OPEN_HEAD = 'Open question'
+// One open question in the current turn, owned by SESSION through the ledger, through memory only, or by nobody.
+const seedOpenQuestion = (on: On, owner: 'ledger' | 'memory' | 'none') => {
+  const question = { id: 1, head: OPEN_HEAD, at: 1, turnId: 'turn-a', status: 'open', trackedBy: 'a-call' }
+  blobPool(on)
+  const initial = { ...EMPTY, ...(owner === 'ledger' && { session_id: SESSION }), nextQuestionId: 2, questions: [question] }
+  const rows = atomStore<Ledger>(on, 'ledger', initial as Ledger)
+  atomStore(on, 'seen', seenOf(initial))
+  atomStore(on, 'turn', { currentId: 'turn-a', gatedTurnId: null, eventOrder: 0 })
+  atomStore<Pending>(on, 'pending', { inputs: [], nextId: 1 })
+  const memory = atomStore<{ isUnsaved: boolean; reason: string; memorySession?: string }>(on, 'durability',
+    { isUnsaved: false, reason: '', ...(owner === 'memory' && { memorySession: SESSION }) })
+  pluginStore(on, owner === 'ledger' ? { [`s:${SESSION}`]: { v: 1, savedAt: 1, ledger: initial } } : {})
+  on('session.messages', () => ({ value: [] }))
+  on('classic.Stop', () => ({}))
+  return { rows, memory, gate: watch(on), lines: logs(on) }
+}
+// The first `session.id` throws, so intake is provisional; later calls name OTHER. The downstream
+// `prompt.submit` fails, so the `finally` publish runs. With `switchAtPublish`, the first identity call
+// after the downstream failure is the publish's own: OTHER takes the rows there, ledger first, then memory.
+const transientFixture = (on: On, owner: 'ledger' | 'memory' | 'none', switchAtPublish = false) => {
+  const seeded = seedOpenQuestion(on, owner)
+  const run = { calls: 0, downstreamFailed: false, switched: false }
+  on('session.id', () => {
+    if (run.calls++ === 0) throw new Error('identity unavailable')
+    if (switchAtPublish && run.downstreamFailed && !run.switched) {
+      run.switched = true
+      seeded.rows.value = { ...EMPTY, session_id: OTHER }
+      seeded.memory.value = { ...seeded.memory.value, memorySession: OTHER }
+    }
+    return { value: OTHER }
+  })
+  // The engine reports a throwing test hook as skipped, so intake's own next() rejects with its HooksError.
+  on('prompt.submit', () => { run.downstreamFailed = true; throw new Error('downstream failed') })
+  return { ...seeded, run }
+}
+
+test('a transient identity failure and a downstream error publish no other owner\'s rows', async ($, on) => {
+  const { gate, lines } = transientFixture(on, 'ledger')
+  await expect(submitMidTurn($)).rejects.toThrow('no implementation for prompt.submit')
+  expect(gate.text).toBe('{}')
+  expect(lines).toContain('track: Stop snapshot not published: session owner changed')
+})
+
+test('a transient identity failure with the previous owner in memory publishes no other owner\'s rows', async ($, on) => {
+  const { gate, lines } = transientFixture(on, 'memory')
+  await expect(submitMidTurn($)).rejects.toThrow('no implementation for prompt.submit')
+  expect(gate.text).toBe('{}')
+  expect(lines).toContain('track: Stop snapshot not published: session owner changed')
+})
+
+test('a transient identity failure on unowned rows still publishes them', async ($, on) => {
+  const { gate, lines } = transientFixture(on, 'none')
+  await expect(submitMidTurn($)).rejects.toThrow('no implementation for prompt.submit')
+  expect(JSON.parse(gate.text).session_id).toBe(OTHER)
+  expect(lines.filter(line => line.includes('Stop snapshot not published'))).toEqual([])
+})
+
+test('a switch during the publish publishes no other owner\'s rows', async ($, on) => {
+  const { gate, lines, run } = transientFixture(on, 'memory', true)
+  await expect(submitMidTurn($)).rejects.toThrow('no implementation for prompt.submit')
+  expect(run.switched, 'control: the other session took the rows during the publish').toBe(true)
+  expect(gate.text).not.toContain(OPEN_HEAD)
+  expect(lines).toContain('track: Stop snapshot not published: session owner changed')
+})
+
+// A later hook sees a session that does not own the rows: turn.start and Stop publish through the same guard.
+const otherSessionFixture = (on: On) => {
+  const seeded = seedOpenQuestion(on, 'ledger')
+  on('session.id', () => ({ value: OTHER }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  return seeded
+}
+
+test('turn.start publishes no other owner\'s rows', async ($, on) => {
+  const { gate, lines } = otherSessionFixture(on)
+  await $.turn.start({ text: 'next', turnId: 'turn-a' } as never)
+  expect(gate.text).not.toContain(OPEN_HEAD)
+  expect(lines).toContain('track: Stop snapshot not published: session owner changed')
+})
+
+test('a Stop publishes no other owner\'s rows', async ($, on) => {
+  const { gate, lines } = otherSessionFixture(on)
+  expect((await $.classic.Stop({ stop_hook_active: false, session_id: OTHER } as never) as { block?: string }).block).toBeUndefined()
+  expect(gate.text).not.toContain(OPEN_HEAD)
+  expect(lines).toContain('track: Stop snapshot not published: session owner changed')
+})
+
 const diagnoseBundle = (r: Record<string, unknown>): { ring?: unknown } | undefined => {
   if (typeof r.result !== 'string') return undefined
   try { return JSON.parse(r.result) } catch { return undefined }
