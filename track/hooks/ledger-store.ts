@@ -978,7 +978,8 @@ async function forgetUnprovenRewind($: EngineInterface, id: string): Promise<voi
 
 // The rewind check's lease, taken when free. It waits behind queued saves and resumes, as every
 // other lease acquisition does, so 'held-elsewhere' can only mean another process holds the session
-// (ensureWriter has then marked it shared). A failure for any other reason is left to the save.
+// (ensureWriter has then marked it shared) or this process's earlier Track instance still does after
+// a hot reload (not marked). A failure for any other reason is left to the save.
 export async function acquireRewindLease($: EngineInterface, session: string): Promise<'acquired' | 'held-elsewhere' | 'failed'> {
   // A lease this module already holds needs no acquisition, so it cannot race and need not wait.
   if (writer.session === session && writer.lease !== null) return 'acquired'

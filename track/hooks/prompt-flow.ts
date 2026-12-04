@@ -90,7 +90,8 @@ export async function observeRewind($: EngineInterface, submitted?: string): Pro
   // transcript, where that session's calls are absent. A viewport check selects no session; the
   // next owned event loads this session's rows, and a later check judges those.
   if (l.session_id !== undefined && l.session_id !== session) return true
-  // While another process holds the session, a rewind save here would be refused; judge later.
+  // While another process, or this process's earlier Track instance, holds the session, a rewind
+  // save here would be refused; judge later.
   if (await acquireRewindLease($, session) === 'held-elsewhere') return true
   if (pending === session && !(await saveLedger($))) return false
   if (!hasJudged) {
