@@ -8,6 +8,43 @@ export type Engine = Parameters<TestBody>[0]
 export type On = Parameters<TestBody>[1]
 export type StateKey = keyof PluginState['track']
 
+// MockClock.settle() does not wait for crypto.subtle work, so a save can still be digesting when it returns.
+// The frozen global crypto is replaced by a pass-through that records each digest until it settles;
+// every other subtle member is forwarded to the real object.
+const digestsInFlight = new Set<Promise<unknown>>()
+const SETTLE_WORK_ROUNDS = 50
+const realSubtle = crypto.subtle
+const underlyingDigest = realSubtle.digest.bind(realSubtle)
+const trackedDigest = (...args: Parameters<typeof underlyingDigest>) => {
+  const pending = underlyingDigest(...args)
+  digestsInFlight.add(pending)
+  const forget = () => { digestsInFlight.delete(pending) }
+  pending.then(forget, forget)
+  return pending
+}
+// The real subtle's members are frozen, so a Proxy over it may not report another digest: the target is a bare object.
+const trackedSubtle = new Proxy({} as typeof realSubtle, {
+  get: (_, member) => {
+    if (member === 'digest') return trackedDigest
+    const value = Reflect.get(realSubtle, member, realSubtle)
+    return typeof value === 'function' ? value.bind(realSubtle) : value
+  },
+})
+Object.defineProperty(globalThis, 'crypto', {
+  value: Object.create(crypto, { subtle: { value: trackedSubtle } }),
+  configurable: true, writable: true,
+})
+
+// settle(), then also wait for every digest started so far, until a settle leaves none in flight.
+export const settleWork = async (clock: { settle: () => Promise<void> }) => {
+  for (let round = 0; round < SETTLE_WORK_ROUNDS; round++) {
+    await clock.settle()
+    if (digestsInFlight.size === 0) return
+    await Promise.allSettled([...digestsInFlight])
+  }
+  throw new Error(`settleWork: crypto.subtle.digest work still in flight after ${SETTLE_WORK_ROUNDS} rounds`)
+}
+
 export const SESSION = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
 // The provenance a window has seen (PluginState['track']['seen']) when a test's ledger stands for
 // this window's own earlier work: a rewind removes only rows whose provenance the window saw

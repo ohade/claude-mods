@@ -3,7 +3,7 @@
 // and fsync. No LIVE SDK cancellation, unload or power-loss proof.
 import { expect, mock, test } from 'claude-code/testing'
 import { checksumOf, describeCheckpoint } from '../hooks/checkpoint'
-import { EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, logs, pluginStore, seenOf, trackCommand, writerLocks } from './kit'
+import { EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, logs, pluginStore, seenOf, settleWork, trackCommand, writerLocks } from './kit'
 import type { Engine, GrantFault, LockAck, LockGrant, On, WriterLockOptions } from './kit'
 
 const CONFIG = '/fixture/config'
@@ -120,11 +120,11 @@ const command = async ($: Engine, args: string) => (await trackCommand($, args))
 const drive = async <T,>(f: Fixture, call: Promise<T>): Promise<T> => {
   let finished = false
   void call.then(() => { finished = true }, () => { finished = true })
-  await f.clock.settle()
+  await settleWork(f.clock)
   if (!finished) await f.clock.advance(DRIVE_MS)
   if (!finished) {
     f.locks.deadman()
-    await f.clock.settle()
+    await settleWork(f.clock)
   }
   return call
 }
@@ -291,10 +291,10 @@ test('TRACK-39 P1b a held store write holds back its request and the queued clas
   let classifying: Promise<string> | undefined
   let held = { waiting: false, requests: -1, writes: -1 }
   try {
-    await f.clock.settle()
+    await settleWork(f.clock)
     held = { waiting: f.hold.waiting, requests: f.locks.requests.length, writes: 0 }
     classifying = command($, 'classifier on')
-    await f.clock.settle()
+    await settleWork(f.clock)
     held.writes = f.locks.timeline.filter(event => event === 'spawn:write').length
   } finally {
     f.hold.release()
@@ -803,13 +803,13 @@ test('TRACK-39 P1b a missing acknowledgement times out 2000 ms after the request
   let violations: string[] = []
   const seen = { writing: -1, whileWriting: true, requests: -1, written: true, before: true, at: false }
   try {
-    await f.clock.settle()
+    await settleWork(f.clock)
     violations = protocolViolations(f.locks)
     seen.writing = writes
     await f.clock.advance(3000)
     seen.whileWriting = saving.finished
     releaseWrite()
-    await f.clock.settle()
+    await settleWork(f.clock)
     seen.requests = f.locks.requests.length
     seen.written = saving.finished
     await f.clock.advance(1999)
@@ -957,12 +957,12 @@ test('TRACK-39 P1b a rewind timer that fires while a transaction is sealed saves
   const saving = startCheckpoint($)
   const sealed = { mounted: false, memory: [] as number[], grants: -1, afterRequest: ['unread'] }
   try {
-    await f.clock.settle()
+    await settleWork(f.clock)
     sealed.mounted = mounting !== undefined
     await mounting
-    await f.clock.settle()
+    await settleWork(f.clock)
     await f.clock.advance(1000)
-    await f.clock.settle()
+    await settleWork(f.clock)
     sealed.memory = questions()
     sealed.grants = f.locks.grants.length
     const first = f.locks.grants[0]
@@ -970,7 +970,7 @@ test('TRACK-39 P1b a rewind timer that fires while a transaction is sealed saves
     sealed.afterRequest = interval.slice(interval.indexOf(`request:${first?.id}`) + 1).filter(event => DURABLE.test(event) || event.startsWith('grant:'))
   } finally {
     releaseAck()
-    await f.clock.settle()
+    await settleWork(f.clock)
     await mounting
     await drive(f, saving.result!)
     await closeAll(f)
