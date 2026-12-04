@@ -260,6 +260,23 @@ def read_lease_record(descriptor):
     return record if isinstance(record, dict) else None
 
 
+def has_lease_record_shape(record):
+    # A lease written before the owner and helper fields existed stays valid across a deploy.
+    if set(record) == {"protocol", "token"}:
+        return True
+    helper = record.get("helper")
+    return (set(record) == {"protocol", "token", "owner", "helper"}
+            and type(record["owner"]) is int
+            and isinstance(helper, dict) and set(helper) == {"pid", "start"}
+            and type(helper["pid"]) is int
+            and (helper["start"] is None or is_process_start(helper["start"])))
+
+
+def is_process_start(start):
+    return (isinstance(start, dict) and set(start) == {"sec", "usec"}
+            and type(start["sec"]) is int and type(start["usec"]) is int)
+
+
 def lease_failure(descriptor, token):
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -269,10 +286,8 @@ def lease_failure(descriptor, token):
             return "session writer identity is unknown"
         if record.get("token") != token:
             return "session writer identity does not match"
-        # A lease written before the owner field existed stays valid across a deploy.
         if (type(record.get("protocol")) is not int or record["protocol"] != 2
-                or set(record) - {"owner"} != {"protocol", "token"}
-                or type(record.get("owner", 0)) is not int):
+                or not has_lease_record_shape(record)):
             return "session writer protocol is not supported"
         return None
     else:
@@ -301,13 +316,37 @@ LEASE_HELD_REASON = "another loaded Track instance owns this session"
 LEASE_RELOAD_REASON = "an earlier Track instance in this Claude process still holds this session"
 
 
+def lease_helper_identity():
+    """This lease helper's pid and start time, so a later lease can tell whether it still runs."""
+    helper = {"pid": os.getpid(), "start": None}
+    if sys.platform == "darwin":
+        try:
+            helper["start"] = probe_process(bind_process_probe(), helper["pid"])["start"]
+        except (IdentityError, OSError, AttributeError):
+            pass
+    return helper
+
+
+def is_running_child(helper, parent):
+    """Whether the recorded process still runs, with the same start time, under parent."""
+    if (sys.platform != "darwin" or not isinstance(helper, dict)
+            or type(helper.get("pid")) is not int or helper.get("start") is None):
+        return False
+    try:
+        identity = probe_process(bind_process_probe(), helper["pid"])
+    except (IdentityError, OSError, AttributeError):
+        return False
+    return identity["ppid"] == parent and identity["start"] == helper["start"]
+
+
 def lease_holder_reason(descriptor, parent):
-    # The record names the last lease writer, which exits when its parent changes, so a record
-    # naming this helper's parent comes from this Claude process: usually the module instance a
-    # hot reload replaced. A guard holds the flock without writing a record, so it can also be a
-    # short guard holding the lock after this process's own lease ended. Both end soon.
+    # The record names the last lease writer, not necessarily the holder: a guard holds the flock
+    # without writing one, and an import keeps its guards for its whole run. A lease helper holds
+    # its flock until it exits, so only a recorded lease helper that still runs under this
+    # helper's parent proves the holder is this Claude process's earlier Track instance.
     holder = read_lease_record(descriptor)
-    if holder is not None and type(holder.get("owner")) is int and holder["owner"] == parent:
+    if (holder is not None and type(holder.get("owner")) is int and holder["owner"] == parent
+            and is_running_child(holder.get("helper"), parent)):
         return LEASE_RELOAD_REASON
     return LEASE_HELD_REASON
 
@@ -320,8 +359,8 @@ def run_lease(directory, name, descriptor, token, parent, disconnected):
     revalidate_leaf(directory, name, descriptor)
     os.ftruncate(descriptor, 0)
     os.lseek(descriptor, 0, os.SEEK_SET)
-    write_all(descriptor, json.dumps({"protocol": 2, "token": token, "owner": parent},
-                                     separators=(",", ":")).encode("ascii"))
+    record = {"protocol": 2, "token": token, "owner": parent, "helper": lease_helper_identity()}
+    write_all(descriptor, json.dumps(record, separators=(",", ":")).encode("ascii"))
     emit("lease", token)
     retain_lock(parent, disconnected)
 

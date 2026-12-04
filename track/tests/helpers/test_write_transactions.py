@@ -200,6 +200,19 @@ class TransactionFixture(unittest.TestCase):
         self.assertIs(receipt.get("ok"), True, receipt)
         return child, receipt
 
+    def assert_lease_record(self, lease_helper):
+        record = json.loads((self.locks / f"{self.session}.lock").read_text(encoding="ascii"))
+        self.assertEqual(set(record), {"protocol", "token", "owner", "helper"}, record)
+        self.assertEqual((record["protocol"], record["token"], record["owner"]),
+                         (2, self.token, os.getpid()))
+        self.assertEqual(set(record["helper"]), {"pid", "start"}, record)
+        self.assertEqual(record["helper"]["pid"], lease_helper.process.pid)
+        start = record["helper"]["start"]
+        self.assertEqual(set(start), {"sec", "usec"}, record)
+        self.assertGreater(start["sec"], 0)
+        self.assertTrue(0 <= start["usec"] < 1000000, record)
+        return record
+
     def start_transaction(self, **kwargs):
         self.start_success("lease", **kwargs)
         child, receipt = self.start_success("write", **kwargs)
@@ -387,15 +400,14 @@ class DurableTransactionTests(TransactionFixture):
         return transaction
 
     def test_00_v2_write_grant_has_already_durable_transaction(self):
-        _, lease = self.start_success("lease")
+        lease_helper, lease = self.start_success("lease")
         writer, grant = self.start_success("write")
         # Primary RED: valid old lease/write grants reach this assertion directly.
         self.require_transaction(grant)
         self.assertEqual(lease, {
             "ok": True, "protocol": 2, "mode": "lease", "token": self.token,
         })
-        self.assertEqual(json.loads((self.locks / (self.session + ".lock")).read_bytes()),
-                         {"protocol": 2, "token": self.token, "owner": os.getpid()})
+        self.assert_lease_record(lease_helper)
         self.assert_marker(writer, grant)
 
     def test_exact_nonce_completes_and_preserves_unrelated_file(self):
@@ -695,11 +707,23 @@ class LeaseProtocolTests(TransactionFixture):
         client = (HELPER.parent / "writer-lock.ts").read_text(encoding="utf-8")
         self.assertIn(f"LEASE_RELOAD_REASON = '{reason}'", client)
 
-    def test_lease_record_names_its_owner_process_and_still_authorizes_writes(self):
-        self.start_success("lease")
-        record = json.loads((self.locks / f"{self.session}.lock").read_text(encoding="ascii"))
-        self.assertEqual(record, {"protocol": 2, "token": self.token, "owner": os.getpid()})
+    def test_lease_record_names_its_owner_and_helper_process_and_still_authorizes_writes(self):
+        lease_helper, _ = self.start_success("lease")
+        self.assert_lease_record(lease_helper)
         self.start_success("write")
+
+    def test_a_foreign_guard_after_this_process_released_its_lease_keeps_the_ordinary_reason(self):
+        # Codex, review of 5cc1795: the record still names this process's ended lease while
+        # another process's guard holds the flock (an import keeps its guards for its whole run).
+        # No live lease helper of this process holds it, so the earlier-instance reason is wrong.
+        lease_helper, _ = self.start_success("lease")
+        lease_helper.stop()
+        guard, receipt = self.start_success("guard", under_other_parent=True)
+        self.assertEqual(receipt.get("state"), "closed", receipt)
+        refusal = self.spawn("lease", token="fresh-" + uuid.uuid4().hex).read_record()
+        self.assertIs(refusal.get("ok"), False, refusal)
+        self.assertEqual(refusal.get("reason"), "another loaded Track instance owns this session")
+        guard.stop()
 
     def rewrite_lease_record(self, record):
         # FIXTURE: the live lease keeps its flock; only the record it wrote changes, as an older
@@ -715,12 +739,18 @@ class LeaseProtocolTests(TransactionFixture):
         self.rewrite_lease_record({"protocol": 2, "token": self.token})
         self.start_success("write")
 
-    def test_lease_record_with_a_malformed_owner_or_an_extra_key_is_refused(self):
-        self.start_success("lease")
-        for record in ({"protocol": 2, "token": self.token, "owner": str(os.getpid())},
-                       {"protocol": 2, "token": self.token, "owner": True},
-                       {"protocol": 2, "token": self.token, "owner": None},
-                       {"protocol": 2, "token": self.token, "owner": os.getpid(), "extra": 1}):
+    def test_lease_record_with_a_malformed_owner_helper_or_extra_key_is_refused(self):
+        lease_helper, _ = self.start_success("lease")
+        helper = self.assert_lease_record(lease_helper)["helper"]
+        valid = {"protocol": 2, "token": self.token, "owner": os.getpid(), "helper": helper}
+        for record in ({**valid, "owner": str(os.getpid())},
+                       {**valid, "owner": True},
+                       {**valid, "owner": None},
+                       {"protocol": 2, "token": self.token, "owner": os.getpid()},
+                       {**valid, "helper": "helper"},
+                       {**valid, "helper": {"pid": str(helper["pid"]), "start": None}},
+                       {**valid, "helper": {"pid": helper["pid"], "start": {"sec": "1", "usec": 0}}},
+                       {**valid, "extra": 1}):
             with self.subTest(record=record):
                 self.rewrite_lease_record(record)
                 receipt = self.spawn("write").read_record()
