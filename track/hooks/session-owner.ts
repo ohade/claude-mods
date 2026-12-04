@@ -5,7 +5,7 @@ import { checkpointFailure } from './checkpoint'
 import type { Checkpoint } from './checkpoint'
 import { LOADED_IDENTITY, EMPTY_LEDGER, IDLE, reason, ringOwner, noteEvent, ownership, OwnerChanged, updateLedger, eventRing, gateCache, configDir } from './track-state'
 import type { OwnerToken, Owned } from './track-state'
-import { saveLedger, resumeOwned } from './ledger-store'
+import { saveLedger, resumeOwned, clearForNewOwner } from './ledger-store'
 import { MAX_INPUTS } from './prompt-intake'
 import type { DiagnosePorts } from './diagnose-flow'
 import { FRESHNESS_KINDS, INPUT_CLAIM_KIND, claimName, inputClaimTurn } from './turn-guidance'
@@ -167,9 +167,7 @@ export function switchOwner($: EngineInterface, id: string): Promise<void> {
     // different target: clear the atoms to fail toward the safe side.
     const owner = (await read($, ledger)).session_id ?? (await read($, durability)).memorySession
     if (owner !== id) {
-      await update($, turn, () => ({ currentId: null, gatedTurnId: null }))
-      await update($, activity, () => IDLE)
-      await update($, pending, p => ({ ...p, inputs: [] }))
+      await clearForNewOwner($, id)
       // TRACK-46 A4: a classic resume runs no session.start, so the drawn-row cache would still
       // name the old session; its rows are never this session's jump targets.
       if (renderSaved.session !== id) {
