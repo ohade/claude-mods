@@ -54,9 +54,18 @@ export const fitInputReason = (snapshot: GateSnapshot, index: number, reason: st
   return false
 }
 
-export async function publishGate($: EngineInterface, token?: OwnerToken): Promise<GateSnapshot | undefined> {
+// At most one replacement publish waits in the queue after the epoch fence skipped a run.
+const fenceRepublish = { queued: false }
+
+export function publishGate($: EngineInterface, token?: OwnerToken): Promise<GateSnapshot | undefined> {
+  return queuePublish($, token, false)
+}
+
+// `isReplacement` marks the publish the epoch fence queued: it clears the dedupe flag when its own run starts.
+async function queuePublish($: EngineInterface, token: OwnerToken | undefined, isReplacement: boolean): Promise<GateSnapshot | undefined> {
   let turnId: string | null | undefined
   const run = gateWrites.queue.then(async () => {
+    if (isReplacement) fenceRepublish.queued = false
     const epoch = ownership.epoch
     assertOwner(token)
     const memoryOwner = (await read($, durability)).memorySession
@@ -105,8 +114,15 @@ export async function publishGate($: EngineInterface, token?: OwnerToken): Promi
     // The turn, activity and pending are read after the ledger: a switch clears them before it writes the new owner.
     const rowsOwner = l.session_id ?? memoryOwner
     if (typeof rowsOwner === 'string' && snapshot.session_id !== rowsOwner) throw new OwnerChanged()
-    // A switch that started during this run may have mixed two owners' inputs, and its own publish follows this one in the queue.
-    if (ownership.epoch !== epoch) throw new OwnerChanged()
+    // A switch that started during this run may have mixed two owners' inputs. A replacement publish reads the state
+    // after the switch, and the switch's own publish also follows on success. Only this check queues one: a stable owner mismatch would loop.
+    if (ownership.epoch !== epoch) {
+      if (!fenceRepublish.queued) {
+        fenceRepublish.queued = true
+        void queuePublish($, undefined, true)
+      }
+      throw new OwnerChanged()
+    }
     ringOwner.id = snapshot.session_id
     await $.env.set('TRACK_GATE_SNAPSHOT', JSON.stringify(snapshot))
     gateCache.last = { session_id: snapshot.session_id, gate: { open_count: snapshot.open.length, input_count: snapshot.inputs.length,
@@ -546,12 +562,26 @@ export async function resumeLedger($: EngineInterface, context: WriteContext, id
       await applyRestored($, context, id, restored, raw?.checkpoint ?? head?.checkpoint, head?.generation, head?.checkpoint.revision)
 }
 
+// The owner handoff's clear, shared by a switch and a save under a new session. The record lets a save inside a switch skip a second clear only when no ownership event has happened since this one.
+const ownerClear = { id: undefined as string | undefined, epoch: -1 }
+export async function clearForNewOwner($: EngineInterface, id: string): Promise<void> {
+  await update($, turn, () => ({ currentId: null, gatedTurnId: null }))
+  await update($, activity, () => IDLE)
+  await update($, pending, p => ({ ...p, inputs: [] }))
+  // The epoch moves after the clear so that a publish that read the previous turn before it fails the fence.
+  ownership.epoch++
+  ownerClear.id = id
+  ownerClear.epoch = ownership.epoch
+}
+
 // Shared by the legacy and v3 resumes: `missingRevision` is the remembered
 // revision of a durable checkpoint whose body is missing.
 export async function applyRestored($: EngineInterface, context: WriteContext, id: string, restored: Ledger | undefined, checkpoint: Checkpoint | undefined, generation: string | undefined, missingRevision: number | undefined): Promise<void> {
       let memory = await read($, ledger)
       const memoryOwner = memory.session_id ?? (await read($, durability)).memorySession
       if (memoryOwner !== undefined && memoryOwner !== id) {
+        // A save hands the rows over without a switch, or inside a switch that has not cleared yet; the clear is skipped only when the latest ownership event was this session's clear.
+        if (ownerClear.id !== id || ownerClear.epoch !== ownership.epoch) await clearForNewOwner($, id)
         const pristine = sameValue(memory, EMPTY_LEDGER)
         if (!pristine) await preserveVersion($, context, id, 'session-switch', { source_session: memoryOwner, ledger: memory })
         const stale = memory
