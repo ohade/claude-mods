@@ -931,3 +931,91 @@ test('the record\'s own session keeps its turn through a real turn.start', async
   expect(state.ledger.value.session_id, 'control: the save handed the rows to B').toBe(OTHER)
   expect(state.turn.value.currentId, 'B\'s own turn survives its own save').toBe('turn-b')
 })
+
+// A read-only request selects the owner but is not new work: after a failed switch to B, A's /track order, /track status or lookup_rows
+// must keep the record the switch left, or B's own save clears B's turn (Codex's LOW on d08313f). Each request runs through its real entry point.
+const READ_ONLY_REQUESTS = {
+  '/track order': async ($: Engine) => JSON.parse((await $.command.run({ command: 'track', args: 'order' } as never)).text ?? '{}').ok === true,
+  '/track status': async ($: Engine) => ((await $.command.run({ command: 'track', args: 'status' } as never)).text ?? '').startsWith('track: 1 questions (1 open)'),
+  'lookup_rows': async ($: Engine) => JSON.parse(String((await $.tool.call({ tool: 'mcp__track__lookup_rows', tool_use_id: 'lookup-a' } as never)).result)).ok === true,
+}
+for (const [request, run] of Object.entries(READ_ONLY_REQUESTS)) {
+  test(`a read-only ${request} after a failed switch keeps the record's own turn`, async ($, on) => {
+    const lease: { leaseFailure?: string } = { leaseFailure: 'lease helper unavailable' }
+    const state = previousOwnerState(on, lease)
+    let current = OTHER
+    on('session.id', () => ({ value: current }))
+    on('classic.SessionStart', () => ({}))
+    on('turn.start', (_, e) => ({ turnId: e.turnId }))
+    await $.classic.SessionStart({ source: 'resume', session_id: OTHER } as never)
+    const failedSwitch = state.durability.value.reason
+    lease.leaseFailure = undefined
+    await $.turn.start({ text: 'b', turnId: 'turn-b' } as never)
+    const turnAfterStart = state.turn.value.currentId
+    current = SESSION
+    const answered = await run($)
+    current = OTHER
+    const saved = checkpointResult(await checkpointUnder($))
+    expect(failedSwitch, 'control: the switch to B failed on the lease').toContain('lease helper unavailable')
+    expect(turnAfterStart, 'control: turn.start ran on the main thread with turn-b').toBe('turn-b')
+    expect(answered, `control: ${request} answered under A`).toBe(true)
+    expect(saved.ok, 'control: the save under B succeeded').toBe(true)
+    expect(state.ledger.value.session_id, 'control: the save handed the rows to B').toBe(OTHER)
+    expect(state.turn.value.currentId, 'B\'s own turn survives A\'s read-only request and its own save').toBe('turn-b')
+  })
+}
+
+// A person's typed slash command raises command.run (read-only for /track order and /track status) and then prompt.submit. A /track or built-in
+// command reaches no main-loop work, so its prompt.submit keeps the record too; a skill's slash command reaches the model, so it still drops it.
+const stageTypedCommandUnderA = async ($: Engine, on: On, commands: Array<{ name: string; source: 'builtin' | 'plugin' }>, typed: ($: Engine) => Promise<{ answered?: boolean; passedThrough: boolean }>) => {
+  const lease: { leaseFailure?: string } = { leaseFailure: 'lease helper unavailable' }
+  const state = previousOwnerState(on, lease)
+  let current = OTHER
+  on('session.id', () => ({ value: current }))
+  on('classic.SessionStart', () => ({}))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('command.list', () => ({ value: commands.map(c => ({ name: c.name, description: c.name, source: c.source })) }))
+  await $.classic.SessionStart({ source: 'resume', session_id: OTHER } as never)
+  const failedSwitch = state.durability.value.reason
+  lease.leaseFailure = undefined
+  await $.turn.start({ text: 'b', turnId: 'turn-b' } as never)
+  const turnAfterStart = state.turn.value.currentId
+  current = SESSION
+  const { answered, passedThrough } = await typed($)
+  current = OTHER
+  const saved = checkpointResult(await checkpointUnder($))
+  expect(failedSwitch, 'control: the switch to B failed on the lease').toContain('lease helper unavailable')
+  expect(turnAfterStart, 'control: turn.start ran on the main thread with turn-b').toBe('turn-b')
+  if (answered !== undefined) expect(answered, 'control: the typed command was answered under A').toBe(true)
+  expect(passedThrough, 'control: the typed prompt was passed through, not dropped').toBe(true)
+  expect(saved.ok, 'control: the save under B succeeded').toBe(true)
+  expect(state.ledger.value.session_id, 'control: the save handed the rows to B').toBe(OTHER)
+  return state
+}
+const submitTyped = async ($: Engine, text: string) => {
+  const result = await $.prompt.submit({ text, origin: { kind: 'composer' } } as never) as { text?: string; drop?: string }
+  return result.drop === undefined && result.text === text
+}
+const TYPED_COMMANDS = {
+  '/track order': async ($: Engine) => {
+    const answered = await READ_ONLY_REQUESTS['/track order']($)
+    return { answered, passedThrough: await submitTyped($, '/track order') }
+  },
+  '/track status': async ($: Engine) => {
+    const answered = await READ_ONLY_REQUESTS['/track status']($)
+    return { answered, passedThrough: await submitTyped($, '/track status') }
+  },
+  '/help': async ($: Engine) => ({ passedThrough: await submitTyped($, '/help') }),
+}
+for (const [command, typed] of Object.entries(TYPED_COMMANDS)) {
+  test(`a read-only typed ${command} after a failed switch keeps the record's own turn`, async ($, on) => {
+    const state = await stageTypedCommandUnderA($, on, [{ name: 'help', source: 'builtin' }], typed)
+    expect(state.turn.value.currentId, 'B\'s own turn survives A\'s typed command and its own save').toBe('turn-b')
+  })
+}
+
+test('a typed skill command from the previous owner after a failed switch makes a later save clear', async ($, on) => {
+  const state = await stageTypedCommandUnderA($, on, [{ name: 'shipit', source: 'plugin' }], async $ => ({ passedThrough: await submitTyped($, '/shipit') }))
+  expect(state.turn.value.currentId, 'A\'s slash command reached the model, so the save cleared the turn').toBeNull()
+})

@@ -8,7 +8,7 @@ import { launchOwner, agentLaunchOwner, rememberOwner, rememberLaunch } from './
 import { withStatus, STEP_STATUSES } from './ledger-policy'
 import { headOf } from './ledger-text'
 import { createTask, updateTask, replaceTodos } from './task-sync-commands'
-import { TRACK_QUESTION, MARK_STEP, TRACK_STEPS, RESTORE_TRACKER, STEPS, EMPTY_LEDGER, IDLE, persistence, ownership, OwnerChanged, isOwnerCurrent, assertOwner, updateOwnedLedger } from './track-state'
+import { TRACK_QUESTION, MARK_STEP, TRACK_STEPS, RESTORE_TRACKER, LOOKUP_ROWS, STEPS, EMPTY_LEDGER, IDLE, persistence, ownership, OwnerChanged, isOwnerCurrent, assertOwner, updateOwnedLedger } from './track-state'
 import type { OwnerToken } from './track-state'
 import { publishGate, saveLedger, savePendingCause } from './ledger-store'
 import { captureMintOwner, ownerChangedResult, isFailedCheckpointResult, restoreOwnerChangedResult, ensureOwner } from './session-owner'
@@ -50,7 +50,7 @@ export async function ownedToolCall($: Parameters<OwnedToolCallHook>[0], e: Para
   if (e.agentId !== undefined) return next(e)
   let token: OwnerToken = { owner: undefined, epoch: ownership.epoch }
   if (ownedTools.has(e.tool)) {
-    const owned = await ensureOwner($)
+    const owned = await ensureOwner($, { readOnly: e.tool === LOOKUP_ROWS })
     if (!owned.ok && !owned.isIdentity) {
       const text = `track: ${owned.reason}`
       return e.tool === RESTORE_TRACKER && e.expected_checkpoint !== undefined
