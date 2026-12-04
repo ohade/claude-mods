@@ -965,9 +965,10 @@ for (const [request, run] of Object.entries(READ_ONLY_REQUESTS)) {
   })
 }
 
-// A person's typed slash command raises command.run (read-only for /track order and /track status) and then prompt.submit. A /track or built-in
-// command reaches no main-loop work, so its prompt.submit keeps the record too; a skill's slash command reaches the model, so it still drops it.
-const stageTypedCommandUnderA = async ($: Engine, on: On, commands: Array<{ name: string; source: 'builtin' | 'plugin' }>, typed: ($: Engine) => Promise<{ answered?: boolean; passedThrough: boolean }>, runsUnder = SESSION) => {
+// Stages a failed switch to B, B's own turn, one slash-command request run under a chosen session (default A), then a tokenless save under B.
+// Callers: a typed /track or built-in command (command.run, read-only for /track order and /track status, then prompt.submit; no main-loop work, so
+// the record is kept), a typed skill command (reaches the model, so it still drops the record) and a subagent's slash prompt (run under B).
+const stageCommandAfterFailedSwitch = async ($: Engine, on: On, commands: Array<{ name: string; source: 'builtin' | 'plugin' }>, request: ($: Engine) => Promise<{ answered?: boolean; passedThrough: boolean }>, runsUnder = SESSION) => {
   const lease: { leaseFailure?: string } = { leaseFailure: 'lease helper unavailable' }
   const state = previousOwnerState(on, lease)
   let current = OTHER
@@ -982,13 +983,13 @@ const stageTypedCommandUnderA = async ($: Engine, on: On, commands: Array<{ name
   await $.turn.start({ text: 'b', turnId: 'turn-b' } as never)
   const turnAfterStart = state.turn.value.currentId
   current = runsUnder
-  const { answered, passedThrough } = await typed($)
+  const { answered, passedThrough } = await request($)
   current = OTHER
   const saved = checkpointResult(await checkpointUnder($))
   expect(failedSwitch, 'control: the switch to B failed on the lease').toContain('lease helper unavailable')
   expect(turnAfterStart, 'control: turn.start ran on the main thread with turn-b').toBe('turn-b')
   if (answered !== undefined) expect(answered, 'control: the typed command was answered under A').toBe(true)
-  expect(passedThrough, 'control: the typed prompt was passed through, not dropped').toBe(true)
+  expect(passedThrough, 'control: the slash prompt was passed through, not dropped').toBe(true)
   expect(saved.ok, 'control: the save under B succeeded').toBe(true)
   expect(state.ledger.value.session_id, 'control: the save handed the rows to B').toBe(OTHER)
   return state
@@ -1010,19 +1011,19 @@ const TYPED_COMMANDS = {
 }
 for (const [command, typed] of Object.entries(TYPED_COMMANDS)) {
   test(`a read-only typed ${command} after a failed switch keeps the record's own turn`, async ($, on) => {
-    const state = await stageTypedCommandUnderA($, on, [{ name: 'help', source: 'builtin' }], typed)
+    const state = await stageCommandAfterFailedSwitch($, on, [{ name: 'help', source: 'builtin' }], typed)
     expect(state.turn.value.currentId, 'B\'s own turn survives A\'s typed command and its own save').toBe('turn-b')
   })
 }
 
 test('a typed skill command from the previous owner after a failed switch makes a later save clear', async ($, on) => {
-  const state = await stageTypedCommandUnderA($, on, [{ name: 'shipit', source: 'plugin' }], async $ => ({ passedThrough: await submitTyped($, '/shipit') }))
+  const state = await stageCommandAfterFailedSwitch($, on, [{ name: 'shipit', source: 'plugin' }], async $ => ({ passedThrough: await submitTyped($, '/shipit') }))
   expect(state.turn.value.currentId, 'A\'s slash command reached the model, so the save cleared the turn').toBeNull()
 })
 
 // A subagent's slash prompt carries agentId, takes no owner token and does not describe the main turn: it must not drop the record (Codex's LOW on 04f2073).
 test('a subagent\'s skill command after a failed switch keeps the record\'s own turn', async ($, on) => {
-  const state = await stageTypedCommandUnderA($, on, [{ name: 'shipit', source: 'plugin' }], async $ => {
+  const state = await stageCommandAfterFailedSwitch($, on, [{ name: 'shipit', source: 'plugin' }], async $ => {
     const result = await $.prompt.submit({ text: '/shipit', agentId: 'agent-1', origin: { kind: 'composer' } } as never) as { text?: string; drop?: string }
     return { passedThrough: result.drop === undefined && result.text === '/shipit' }
   }, OTHER)
