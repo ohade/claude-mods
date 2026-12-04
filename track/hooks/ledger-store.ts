@@ -26,7 +26,7 @@ import { SAVED_INDEX, commitSave, nextIndex, patchCompacted, rollbackSave, saved
 import type { SaveJournal, SavedIndex, SavedReads } from './save-journal'
 import { classifyHistoryReceipt } from './history-receipts'
 import type { HistoryRun, HistoryOp } from './history-receipts'
-import { STORE_BUDGET, TRACK_QUESTION, SESSION_ID, ANSWER, CLASSIFIER_KEY, EMPTY_LEDGER, IDLE, reason, persistence, savedRevisions, saveRecoveries, writer, gateWrites, ringOwner, noteEvent, gateCache, configDir, sha256Hex, OwnerChanged, assertOwner, updateLedger } from './track-state'
+import { STORE_BUDGET, TRACK_QUESTION, SESSION_ID, ANSWER, CLASSIFIER_KEY, EMPTY_LEDGER, IDLE, reason, persistence, savedRevisions, saveRecoveries, writer, gateWrites, ringOwner, noteEvent, gateCache, configDir, sha256Hex, OwnerChanged, ownership, assertOwner, updateLedger } from './track-state'
 import type { LockStream, OwnerToken } from './track-state'
 import { closeLock, guardStates, acquireLock, writeContext, assertWriteOpen, transactionOperation, finishWrite, ensureWriter, LeaseHeldElsewhere } from './writer-lock'
 import type { WriteContext } from './writer-lock'
@@ -57,11 +57,12 @@ export const fitInputReason = (snapshot: GateSnapshot, index: number, reason: st
 export async function publishGate($: EngineInterface, token?: OwnerToken): Promise<GateSnapshot | undefined> {
   let turnId: string | null | undefined
   const run = gateWrites.queue.then(async () => {
+    const epoch = ownership.epoch
     assertOwner(token)
-    const t = await read($, turn)
-    turnId = t.currentId
     const memoryOwner = (await read($, durability)).memorySession
     const l = await read($, ledger)
+    const t = await read($, turn)
+    turnId = t.currentId
     const open = l.questions.filter(q => q.cleared !== true && q.status === 'open' && q.turnId === t.currentId)
     const fresh = t.freshness?.turnId === t.currentId ? t.freshness : undefined
     const a = await read($, activity)
@@ -101,8 +102,11 @@ export async function publishGate($: EngineInterface, token?: OwnerToken): Promi
     if (token?.owner !== undefined && snapshot.session_id !== token.owner) throw new OwnerChanged()
     // A snapshot is never published under a session that does not own the rows it was built from, token or not.
     // Memory is read before the ledger: a switch writes the ledger first and `memorySession` second.
+    // The turn, activity and pending are read after the ledger: a switch clears them before it writes the new owner.
     const rowsOwner = l.session_id ?? memoryOwner
     if (typeof rowsOwner === 'string' && snapshot.session_id !== rowsOwner) throw new OwnerChanged()
+    // A switch that started during this run may have mixed two owners' inputs, and its own publish follows this one in the queue.
+    if (ownership.epoch !== epoch) throw new OwnerChanged()
     ringOwner.id = snapshot.session_id
     await $.env.set('TRACK_GATE_SNAPSHOT', JSON.stringify(snapshot))
     gateCache.last = { session_id: snapshot.session_id, gate: { open_count: snapshot.open.length, input_count: snapshot.inputs.length,
