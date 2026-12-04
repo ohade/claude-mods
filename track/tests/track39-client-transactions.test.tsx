@@ -132,6 +132,7 @@ const drive = async <T,>(f: Fixture, call: Promise<T>): Promise<T> => {
 // Ends with every write grant closed, on the same bounded schedule as drive.
 const closeAll = async (f: Fixture) => {
   const open = () => f.locks.grants.some(grant => !f.locks.timeline.includes(`close:${grant.id}`))
+  await settleWork(f.clock)
   await settleUntil(f.clock, () => !open())
   if (open()) await f.clock.advance(DRIVE_MS)
   await settleUntil(f.clock, () => !open())
