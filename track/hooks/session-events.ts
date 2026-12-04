@@ -260,8 +260,11 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
   const admissionEpoch = ownership.epoch
   let token: OwnerToken | undefined
   let provisional = false
+  const slashPrompt = String(e.text ?? '').trim().startsWith('/')
   if ((e as { agentId?: string }).agentId === undefined) {
-    const owned = await ensureOwner($)
+    // Every main-thread slash prompt is admitted read-only; the slash branch below drops the record once it knows
+    // the command is not /track or built in, because a skill's command reaches the model and starts work.
+    const owned = await ensureOwner($, { readOnly: slashPrompt })
     if (!owned.ok && !owned.isIdentity) {
       // Keep the prompt available when Track cannot select its session's rows.
       return next({ ...e, context: [...(e.context ?? []), `track: ${owned.reason}; Track did not record this prompt.`] })
@@ -363,7 +366,7 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
       // A plugin's prompt (Plannotator's review comments) can add work to a running plan.
       const fromPlugin = e.origin?.kind === 'plugin'
       const needsSteps = (await read($, turn)).composedRule !== RULE
-      if (e.text.trim().startsWith('/')) {
+      if (slashPrompt) {
         // /track and the built-in commands reach no main-loop work: nothing rides on them, and a
         // withdrawn question waits for a prompt the model reads. A skill's slash command reaches the
         // model and starts work, so it carries what a typed prompt carries.
@@ -371,6 +374,7 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
         const isBuiltin = name === 'track' || (await $.command.list()).some(c => c.name === name && c.source === 'builtin')
         assertAdmitted()
         if (isBuiltin) return next(e)
+        noteSessionWork(token?.owner)
       }
       // Phase 2 D6: classic.Stop may not run on this host, so the command hook's inventory of the
       // finished turn's live tasks retires the rest at the next main prompt. Ids launched later stay.

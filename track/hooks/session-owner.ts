@@ -183,14 +183,15 @@ export function switchOwner($: EngineInterface, id: string): Promise<void> {
   return run
 }
 
-export async function ensureOwner($: EngineInterface): Promise<Owned> {
+export async function ensureOwner($: EngineInterface, options: { readOnly?: boolean } = {}): Promise<Owned> {
   const identity = (error: unknown): Owned => ({ ok: false, isIdentity: true, reason: `session identity unavailable: ${reason(error)}; this request did not run` })
   let id: string
   try { id = await $.session.id() } catch (error) { return identity(error) }
   const owner = (await read($, ledger)).session_id ?? (await read($, durability)).memorySession
   if (ownership.running === undefined && (owner === undefined || owner === id)) {
     ringOwner.id = id
-    noteSessionWork(id)
+    // A read-only request selects the owner but is not new work, so it keeps the clear record.
+    if (options.readOnly !== true) noteSessionWork(id)
     return { ok: true, token: { owner: id, epoch: ownership.epoch } }
   }
   try { await switchOwner($, id) }

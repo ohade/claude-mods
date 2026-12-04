@@ -88,7 +88,7 @@ export async function trackCommand($: Parameters<TrackCommandHook>[0], e: Parame
   // TRACK-46 A1/C1: a read-only answer first selects the current session, as tool calls do, so
   // it never reports the previous owner's rows. An identity outage still reads memory.
   const ownerRefusal = async (): Promise<string | undefined> => {
-    const owned = await ensureOwner($)
+    const owned = await ensureOwner($, { readOnly: true })
     return !owned.ok && !owned.isIdentity ? `track: ${owned.reason}` : undefined
   }
   if (arg === 'order') {
