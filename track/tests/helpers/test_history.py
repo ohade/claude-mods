@@ -37,7 +37,7 @@ SCRUB_ENVIRONMENT = {
 }
 PINNED_HELPERS = {
     "writer-lock.py": "0efc8d47f824647d3186e61315adf29e9342bd84ce3b51da29f1ffbc829900b1",
-    "write_transactions.py": "a48a643ba78ca04b353d2e11403ad62f33626f2bad6deba9e24dffb9a1a9ae80",
+    "write_transactions.py": "684808e8e58c47c2fd701c07ab60e7180a6210c8dfc6e84d3a48199ab0325de3",
     "blob-fs.py": "bc96ee378e2e6db1d83238bc7628cc0351868064bbda37cb2360b44fee9e84fd",
 }
 
