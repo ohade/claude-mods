@@ -11,7 +11,7 @@ import { toolContracts } from './tool-contracts'
 import { PANE, STEP_RESULT, STEPS, ANSWER, RULE, AGENT_TASK, EMPTY_LEDGER, IDLE, textOf, reason, writer, noteEvent, freshTurn, ownership, OwnerChanged, isOwnerCurrent, assertOwner, updateLedger } from './track-state'
 import type { OwnerToken } from './track-state'
 import { closeLock } from './writer-lock'
-import { publishGate, saveLedger, saveFailureText } from './ledger-store'
+import { publishGate, saveLedger, saveFailureText, noteSessionWork } from './ledger-store'
 import { renderInstances, renderSaved, memoryToken, switchOwner, ensureOwner } from './session-owner'
 import { freshnessNudge, nudgeFed, missingResultText, nudgeMissingResults, remindFinishedTurn, readStopInventory, inventoryDrops, finishTasks, stepStop, claimedInputIds } from './turn-guidance'
 import { recordTranscriptBaseline, dropRewound, observeResponse, captureResponse, recordPrompt, classifying, labelScheduled, classifierOn, classifyInput, forgetTranscriptBaseline } from './prompt-flow'
@@ -216,6 +216,9 @@ export async function turnStartEvent($: Parameters<TurnStartEventHook>[0], e: Pa
   // its current id, freshness record, input and row binding, and activity. A subagent's start
   // touches none of it, or the main turn's Stop would judge an emptied record.
   if (e.agentId !== undefined) return next(e)
+  let session: string | undefined
+  try { session = await $.session.id() } catch { session = undefined }
+  noteSessionWork(session)
   // prompt.submit may already have stored this turn's inputs, unbound: they are this turn's.
   // A covered input of an earlier turn is done and leaves, and so is one Haiku called
   // not_question; an unresolved one stays. Steps coverage waits for a label still to come: a late
