@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginState } from 'claude-code'
-import type { FreshnessCandidate, FreshnessKind, Ledger, Pending, StepFreshness, Turn } from '../types'
+import type { Activity, FreshnessCandidate, FreshnessKind, Ledger, Pending, PendingInput, StepFreshness, Turn } from '../types'
 import { checksumOf, describeCheckpoint, matchesCheckpoint } from './checkpoint'
 import type { Checkpoint } from './checkpoint'
 import { MAX_INPUTS } from './prompt-intake'
@@ -563,15 +563,29 @@ export async function resumeLedger($: EngineInterface, context: WriteContext, id
 }
 
 // The owner handoff's clear, shared by a switch and a save under a new session. The record lets a save inside a switch skip a second clear only when no ownership event has happened since this one.
-const ownerClear = { id: undefined as string | undefined, epoch: -1 }
-export async function clearForNewOwner($: EngineInterface, id: string): Promise<void> {
-  await update($, turn, () => ({ currentId: null, gatedTurnId: null }))
-  await update($, activity, () => IDLE)
-  await update($, pending, p => ({ ...p, inputs: [] }))
+// It returns what it cleared, as its compare-and-set updates saw it, and the clear's number, so a refused owner write can put it back while no other clear has started.
+type ClearedOwnerState = { turn: Turn; activity: Activity; inputs: PendingInput[]; count: number }
+const ownerClear = { id: undefined as string | undefined, epoch: -1, count: 0 }
+export async function clearForNewOwner($: EngineInterface, id: string): Promise<ClearedOwnerState> {
+  ownerClear.count++
+  const cleared: ClearedOwnerState = { turn: { currentId: null, gatedTurnId: null }, activity: IDLE, inputs: [], count: ownerClear.count }
+  await update($, turn, cur => { cleared.turn = cur; return { currentId: null, gatedTurnId: null } })
+  await update($, activity, cur => { cleared.activity = cur; return IDLE })
+  await update($, pending, p => { cleared.inputs = p.inputs; return { ...p, inputs: [] } })
   // The epoch moves after the clear so that a publish that read the previous turn before it fails the fence.
   ownership.epoch++
   ownerClear.id = id
   ownerClear.epoch = ownership.epoch
+  return cleared
+}
+
+// Puts a clear's values back on each atom that still holds the cleared value, and only while no other clear has started since this one:
+// the check runs inside each compare-and-set, so a later clear that wrote first makes the rerun leave the atom alone. A same-session resume moves the epoch without clearing, so it does not stop the restore. The restore never moves the epoch.
+async function restoreOwnerState($: EngineInterface, cleared: ClearedOwnerState): Promise<void> {
+  const isLatestClear = () => ownerClear.count === cleared.count
+  await update($, turn, cur => isLatestClear() && cur.currentId === null && cur.gatedTurnId === null ? cleared.turn : cur)
+  await update($, activity, cur => isLatestClear() && sameValue(cur, IDLE) ? cleared.activity : cur)
+  await update($, pending, p => isLatestClear() && p.inputs.length === 0 ? { ...p, inputs: cleared.inputs } : p)
 }
 
 // Shared by the legacy and v3 resumes: `missingRevision` is the remembered
@@ -580,16 +594,32 @@ export async function applyRestored($: EngineInterface, context: WriteContext, i
       let memory = await read($, ledger)
       const memoryOwner = memory.session_id ?? (await read($, durability)).memorySession
       if (memoryOwner !== undefined && memoryOwner !== id) {
-        // A save hands the rows over without a switch, or inside a switch that has not cleared yet; the clear is skipped only when the latest ownership event was this session's clear.
-        if (ownerClear.id !== id || ownerClear.epoch !== ownership.epoch) await clearForNewOwner($, id)
         const pristine = sameValue(memory, EMPTY_LEDGER)
         if (!pristine) await preserveVersion($, context, id, 'session-switch', { source_session: memoryOwner, ledger: memory })
+        // A save hands the rows over without a switch, or inside a switch that has not cleared yet. The archive ran first, so a refused archive clears nothing,
+        // and the skip rule is read after it: the clear is skipped only when the latest ownership event was this session's clear.
+        const cleared = ownerClear.id !== id || ownerClear.epoch !== ownership.epoch ? await clearForNewOwner($, id) : undefined
         const stale = memory
-        await updateLedger($, current => {
-          if (!sameValue(current, stale)) throw new Error('ledger changed during session switch; current ledger was kept')
-          return pristine ? current : { ...EMPTY_LEDGER, session_id: id }
-        })
-        await update($, durability, () => ({ isUnsaved: false, reason: '', memorySession: id }))
+        try {
+          await updateLedger($, current => {
+            if (!sameValue(current, stale)) throw new Error('ledger changed during session switch; current ledger was kept')
+            return pristine ? current : { ...EMPTY_LEDGER, session_id: id }
+          })
+          await update($, durability, () => ({ isUnsaved: false, reason: '', memorySession: id }))
+        } catch (error) {
+          // A refused owner write puts the cleared state back, unless the ledger write committed and the rows already belong to this session.
+          if (cleared !== undefined && ((await read($, ledger)).session_id ?? (await read($, durability)).memorySession) !== id) {
+            // The record goes first, and only if it is still this clear's, so a refused restore cannot leave it standing.
+            if (ownerClear.count === cleared.count) ownerClear.id = undefined
+            try {
+              await restoreOwnerState($, cleared)
+              await publishGate($)
+            } catch (restoreError) {
+              $.ui.log(`track: owner state not restored: ${reason(restoreError)}`, { to: 'debug' })
+            }
+          }
+          throw error
+        }
         memory = await read($, ledger)
       }
       const pending = await read($, durability)
