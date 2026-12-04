@@ -286,182 +286,190 @@ export async function promptSubmitEvent($: Parameters<PromptSubmitEventHook>[0],
   const later = asked === undefined ? undefined : askedKey(asked)
   const textHash = trimmed === undefined ? '' : await checksumOf(String(e.text))
   const admits = trimmed !== undefined && (wording || classify)
-  if (!admits && later !== undefined && (await read($, pending)).inputs.some(i => isResentFragment(i, later, textHash))) {
-    try {
-      await update($, pending, p => {
-        assertAdmitted()
-        return supersedeFragments(p, later, textHash)
-      })
-    } catch (error) {
-      if (!(error instanceof OwnerChanged)) throw error
-      return passThrough()
-    }
-  }
-  let added: number | undefined
-  if (trimmed !== undefined && admits) {
-    const excerpt = trimmed.slice(0, 80)
-    const head = headOf(String(e.text))
-    const turnId = typeof e.turnId === 'string' ? e.turnId : null
-    // The prompt row may already be recorded: the newest with these words, not yet taken.
-    const prompts = (await read($, ledger)).prompts
-    let full = false
-    try {
-      await update($, pending, p => {
-        assertAdmitted()
-        added = undefined
-        full = false
-        const admission = admitInput(later === undefined ? p : supersedeFragments(p, later, textHash), { head, excerpt, textHash, turnId, ...(fragment !== undefined && { fragment }), wording, prompts, labelling: new Set([...classifying.keys(), ...labelScheduled]), needsRow: needsQuestion })
-        added = admission.added
-        full = admission.full
-        // Permanent helper claims are named per epoch, so a restarted runtime's input 1 is new.
-        // Inputs already queued when the epoch is minted (a hot reload from an older version)
-        // keep their legacy claim names, so a held one is never held again.
-        if (admission.added === undefined) return admission.next
-        if (p.epoch !== undefined) return { ...admission.next, epoch: p.epoch }
-        const fresh = admission.added
-        return { ...admission.next, inputs: admission.next.inputs.map(i => i.id === fresh ? i : { ...i, legacy: true as const }), epoch: crypto.randomUUID() }
-      })
-    } catch (error) {
-      if (!(error instanceof OwnerChanged)) throw error
-      return passThrough()
-    }
-    if (full) $.ui.toast(`track: ${MAX_INPUTS} prompts still wait for a Track row; this one was not recorded.`)
-    // Started, not awaited: the label is read at Stop. A managed timer stops on a reload.
-    if (added !== undefined && classify) {
-      const id = added
-      const text = withoutDoorbell(String(e.text))
-      const epoch = ownership.epoch
-      labelScheduled.add(id)
-      $.clock.after(0, () => {
-        labelScheduled.delete(id)
-        const run = classifyInput($, id, text, epoch).finally(() => classifying.delete(id))
-        classifying.set(id, run)
-        return run
-      })
-    }
-  }
-  const entered = await (async () => {
-    assertAdmitted()
-    // A finished background task or agent says so in its notification: it leaves the banner.
-    // Its step stays as it is and gains a visible flag, plus one nudge to update it.
-    let followUpLine: string | undefined
-    if (e.origin?.kind === 'task-notification') {
-      const done = [...e.text.matchAll(new RegExp(TASK_ID.source, 'g'))].map(m => m[1] ?? '')
-      if (done.length > 0) followUpLine = await finishTasks($, () => done, assertAdmitted, token)
-    }
-    assertAdmitted()
-    const kept = await dropRewound($, String(e.text ?? ''))
-    // A rewind check that ran after an owner change speaks for the new owner, not for this prompt.
-    assertAdmitted()
-    if (!kept) return { drop: `track: ${saveFailureText('rewind')}. Retry after storage is available.` }
-    const typed = e.origin?.kind === 'composer'
-    // A plugin's prompt (Plannotator's review comments) can add work to a running plan.
-    const fromPlugin = e.origin?.kind === 'plugin'
-    const needsSteps = (await read($, turn)).composedRule !== RULE
-    if (e.text.trim().startsWith('/')) {
-      // /track and the built-in commands reach no main-loop work: nothing rides on them, and a
-      // withdrawn question waits for a prompt the model reads. A skill's slash command reaches the
-      // model and starts work, so it carries what a typed prompt carries.
-      const name = /^\/([^\s]+)/.exec(e.text.trim())?.[1] ?? ''
-      const isBuiltin = name === 'track' || (await $.command.list()).some(c => c.name === name && c.source === 'builtin')
-      assertAdmitted()
-      if (isBuiltin) return next(e)
-    }
-    // Phase 2 D6: classic.Stop may not run on this host, so the command hook's inventory of the
-    // finished turn's live tasks retires the rest at the next main prompt. Ids launched later stay.
-    // After the builtin return: a builtin command reaches no model, so it would lose the line.
-    const origin = e.origin?.kind
-    if ((e as { agentId?: string }).agentId === undefined && typeof token?.owner === 'string' && (origin === 'composer' || origin === 'plugin' || origin === 'task-notification')) {
-      const live = await readStopInventory($, token.owner)
-      if (live !== undefined) {
-        let dropped = 0
-        const line = await finishTasks($, a => {
-          const drops = inventoryDrops(a, live)
-          dropped = drops.length
-          return drops
-        }, assertAdmitted, token)
-        noteEvent($, 'stop.inventory_applied', { dropped, launch_seq: live.launchSeq }, live.turnId)
-        if (line !== undefined) followUpLine = followUpLine === undefined ? line : `${followUpLine} ${line}`
+  let entered: Awaited<ReturnType<PromptSubmitEventHook>>
+  try {
+    if (!admits && later !== undefined && (await read($, pending)).inputs.some(i => isResentFragment(i, later, textHash))) {
+      try {
+        await update($, pending, p => {
+          assertAdmitted()
+          return supersedeFragments(p, later, textHash)
+        })
+      } catch (error) {
+        if (!(error instanceof OwnerChanged)) throw error
+        return passThrough()
       }
     }
-    const lines: string[] = [...(needsSteps ? [STEPS_LINE] : []), ...(followUpLine !== undefined ? [followUpLine] : [])]
-    if ((typed || fromPlugin || e.origin?.kind === 'task-notification') && (e as { agentId?: string }).agentId === undefined) await remindFinishedTurn($, assertAdmitted)
-    const reminder = (await read($, turn)).stepReminder
-    if ((typed || fromPlugin) && (e as { agentId?: string }).agentId === undefined && reminder !== undefined) {
-      lines.push(reminder)
-      await update($, turn, current => {
-        assertAdmitted()
-        return current.stepReminder === reminder ? { ...current, stepReminder: undefined } : current
-      })
-    }
-    const resultReminder = (await read($, turn)).resultReminder
-    if ((typed || fromPlugin) && (e as { agentId?: string }).agentId === undefined && resultReminder !== undefined) {
-      const text = missingResultText((await read($, ledger)).steps, resultReminder.ids)
-      if (text !== undefined) lines.push(text)
-      await update($, turn, current => {
-        assertAdmitted()
-        return current.resultReminder?.turnId === resultReminder.turnId ? { ...current, resultReminder: undefined } : current
-      })
-    }
-    // TRACK-46 unit 3: the command hook's claim file marks an input held even when classic.Stop
-    // never ran or returned early. This prompt's own input is not asked about.
-    if (typeof token?.owner === 'string') {
-      const p = await read($, pending)
-      const unheld = p.inputs.filter(i => i.covered === undefined && i.held !== true && needsQuestion(i) && i.id !== added).sort((a, b) => a.id - b.id).slice(0, MAX_INPUTS)
-      const claimed = await claimedInputIds($, token.owner, unheld, p.epoch)
-      if (claimed.size > 0) {
-        await update($, pending, cur => {
+    let added: number | undefined
+    if (trimmed !== undefined && admits) {
+      const excerpt = trimmed.slice(0, 80)
+      const head = headOf(String(e.text))
+      const turnId = typeof e.turnId === 'string' ? e.turnId : null
+      // The prompt row may already be recorded: the newest with these words, not yet taken.
+      const prompts = (await read($, ledger)).prompts
+      let full = false
+      try {
+        await update($, pending, p => {
           assertAdmitted()
-          const marks = (i: PendingInput) => claimed.has(i.id) && i.covered === undefined && i.held !== true
-          return cur.inputs.some(marks) ? { ...cur, inputs: cur.inputs.map(i => marks(i) ? { ...i, held: true as const } : i) } : cur
+          added = undefined
+          full = false
+          const admission = admitInput(later === undefined ? p : supersedeFragments(p, later, textHash), { head, excerpt, textHash, turnId, ...(fragment !== undefined && { fragment }), wording, prompts, labelling: new Set([...classifying.keys(), ...labelScheduled]), needsRow: needsQuestion })
+          added = admission.added
+          full = admission.full
+          // Permanent helper claims are named per epoch, so a restarted runtime's input 1 is new.
+          // Inputs already queued when the epoch is minted (a hot reload from an older version)
+          // keep their legacy claim names, so a held one is never held again.
+          if (admission.added === undefined) return admission.next
+          if (p.epoch !== undefined) return { ...admission.next, epoch: p.epoch }
+          const fresh = admission.added
+          return { ...admission.next, inputs: admission.next.inputs.map(i => i.id === fresh ? i : { ...i, legacy: true as const }), epoch: crypto.randomUUID() }
+        })
+      } catch (error) {
+        if (!(error instanceof OwnerChanged)) throw error
+        return passThrough()
+      }
+      if (full) $.ui.toast(`track: ${MAX_INPUTS} prompts still wait for a Track row; this one was not recorded.`)
+      // Started, not awaited: the label is read at Stop. A managed timer stops on a reload.
+      if (added !== undefined && classify) {
+        const id = added
+        const text = withoutDoorbell(String(e.text))
+        const epoch = ownership.epoch
+        labelScheduled.add(id)
+        $.clock.after(0, () => {
+          labelScheduled.delete(id)
+          const run = classifyInput($, id, text, epoch).finally(() => classifying.delete(id))
+          classifying.set(id, run)
+          return run
         })
       }
     }
-    // A prompt Stop already asked about once and no row covers yet is named again here.
-    const unresolved = (await read($, pending)).inputs.filter(i => i.held === true && i.covered === undefined && needsQuestion(i))
-    const waiting = unregisteredContext(unresolved)
-    if (waiting !== undefined) lines.push(waiting)
-    const l = await read($, ledger)
-    assertAdmitted()
-    const context = promptContext(l, e.text, ANSWER)
-    if (context.references !== undefined) lines.push(context.references)
-    // A question the user withdrew with ✕ is told to the model once, on whatever prompt it reads next.
-    if (context.withdrawn !== undefined) {
-      lines.push(context.withdrawn)
-      await updateLedger($, cur => {
-        assertAdmitted()
-        return { ...cur, withdrawn: remainingNotices(cur.withdrawn, l.withdrawn) }
-      })
-    }
-    // Unfinished steps the user removed with a confirmed "clear all", told once like a withdrawal.
-    if (context.cleared !== undefined) {
-      lines.push(context.cleared)
-      await updateLedger($, cur => {
-        assertAdmitted()
-        return { ...cur, clearedSteps: remainingNotices(cur.clearedSteps, l.clearedSteps) }
-      })
-    }
-    if (context.open === undefined) {
-      return lines.length === 0 ? next(e) : next({ ...e, context: [...(e.context ?? []), ...lines] })
-    }
-    return next({ ...e, context: [...(e.context ?? []), ...lines, context.open] })
-  })().catch((error: unknown) => {
-    if (!(error instanceof OwnerChanged)) throw error
-    return passThrough()
-  })
-  if (added !== undefined && 'drop' in entered) {
-    const dropped = added
-    // The drop removes this prompt's own input; after an owner change it is not in these rows.
-    await update($, pending, p => {
-      try { assertAdmitted() } catch (error) {
-        if (error instanceof OwnerChanged) return p
-        throw error
+    entered = await (async () => {
+      assertAdmitted()
+      // A finished background task or agent says so in its notification: it leaves the banner.
+      // Its step stays as it is and gains a visible flag, plus one nudge to update it.
+      let followUpLine: string | undefined
+      if (e.origin?.kind === 'task-notification') {
+        const done = [...e.text.matchAll(new RegExp(TASK_ID.source, 'g'))].map(m => m[1] ?? '')
+        if (done.length > 0) followUpLine = await finishTasks($, () => done, assertAdmitted, token)
       }
-      return { ...p, inputs: p.inputs.filter(i => i.id !== dropped) }
+      assertAdmitted()
+      const kept = await dropRewound($, String(e.text ?? ''))
+      // A rewind check that ran after an owner change speaks for the new owner, not for this prompt.
+      assertAdmitted()
+      if (!kept) return { drop: `track: ${saveFailureText('rewind')}. Retry after storage is available.` }
+      const typed = e.origin?.kind === 'composer'
+      // A plugin's prompt (Plannotator's review comments) can add work to a running plan.
+      const fromPlugin = e.origin?.kind === 'plugin'
+      const needsSteps = (await read($, turn)).composedRule !== RULE
+      if (e.text.trim().startsWith('/')) {
+        // /track and the built-in commands reach no main-loop work: nothing rides on them, and a
+        // withdrawn question waits for a prompt the model reads. A skill's slash command reaches the
+        // model and starts work, so it carries what a typed prompt carries.
+        const name = /^\/([^\s]+)/.exec(e.text.trim())?.[1] ?? ''
+        const isBuiltin = name === 'track' || (await $.command.list()).some(c => c.name === name && c.source === 'builtin')
+        assertAdmitted()
+        if (isBuiltin) return next(e)
+      }
+      // Phase 2 D6: classic.Stop may not run on this host, so the command hook's inventory of the
+      // finished turn's live tasks retires the rest at the next main prompt. Ids launched later stay.
+      // After the builtin return: a builtin command reaches no model, so it would lose the line.
+      const origin = e.origin?.kind
+      if ((e as { agentId?: string }).agentId === undefined && typeof token?.owner === 'string' && (origin === 'composer' || origin === 'plugin' || origin === 'task-notification')) {
+        const live = await readStopInventory($, token.owner)
+        if (live !== undefined) {
+          let dropped = 0
+          const line = await finishTasks($, a => {
+            const drops = inventoryDrops(a, live)
+            dropped = drops.length
+            return drops
+          }, assertAdmitted, token)
+          noteEvent($, 'stop.inventory_applied', { dropped, launch_seq: live.launchSeq }, live.turnId)
+          if (line !== undefined) followUpLine = followUpLine === undefined ? line : `${followUpLine} ${line}`
+        }
+      }
+      const lines: string[] = [...(needsSteps ? [STEPS_LINE] : []), ...(followUpLine !== undefined ? [followUpLine] : [])]
+      if ((typed || fromPlugin || e.origin?.kind === 'task-notification') && (e as { agentId?: string }).agentId === undefined) await remindFinishedTurn($, assertAdmitted)
+      const reminder = (await read($, turn)).stepReminder
+      if ((typed || fromPlugin) && (e as { agentId?: string }).agentId === undefined && reminder !== undefined) {
+        lines.push(reminder)
+        await update($, turn, current => {
+          assertAdmitted()
+          return current.stepReminder === reminder ? { ...current, stepReminder: undefined } : current
+        })
+      }
+      const resultReminder = (await read($, turn)).resultReminder
+      if ((typed || fromPlugin) && (e as { agentId?: string }).agentId === undefined && resultReminder !== undefined) {
+        const text = missingResultText((await read($, ledger)).steps, resultReminder.ids)
+        if (text !== undefined) lines.push(text)
+        await update($, turn, current => {
+          assertAdmitted()
+          return current.resultReminder?.turnId === resultReminder.turnId ? { ...current, resultReminder: undefined } : current
+        })
+      }
+      // TRACK-46 unit 3: the command hook's claim file marks an input held even when classic.Stop
+      // never ran or returned early. This prompt's own input is not asked about.
+      if (typeof token?.owner === 'string') {
+        const p = await read($, pending)
+        const unheld = p.inputs.filter(i => i.covered === undefined && i.held !== true && needsQuestion(i) && i.id !== added).sort((a, b) => a.id - b.id).slice(0, MAX_INPUTS)
+        const claimed = await claimedInputIds($, token.owner, unheld, p.epoch)
+        if (claimed.size > 0) {
+          await update($, pending, cur => {
+            assertAdmitted()
+            const marks = (i: PendingInput) => claimed.has(i.id) && i.covered === undefined && i.held !== true
+            return cur.inputs.some(marks) ? { ...cur, inputs: cur.inputs.map(i => marks(i) ? { ...i, held: true as const } : i) } : cur
+          })
+        }
+      }
+      // A prompt Stop already asked about once and no row covers yet is named again here.
+      const unresolved = (await read($, pending)).inputs.filter(i => i.held === true && i.covered === undefined && needsQuestion(i))
+      const waiting = unregisteredContext(unresolved)
+      if (waiting !== undefined) lines.push(waiting)
+      const l = await read($, ledger)
+      assertAdmitted()
+      const context = promptContext(l, e.text, ANSWER)
+      if (context.references !== undefined) lines.push(context.references)
+      // A question the user withdrew with ✕ is told to the model once, on whatever prompt it reads next.
+      if (context.withdrawn !== undefined) {
+        lines.push(context.withdrawn)
+        await updateLedger($, cur => {
+          assertAdmitted()
+          return { ...cur, withdrawn: remainingNotices(cur.withdrawn, l.withdrawn) }
+        })
+      }
+      // Unfinished steps the user removed with a confirmed "clear all", told once like a withdrawal.
+      if (context.cleared !== undefined) {
+        lines.push(context.cleared)
+        await updateLedger($, cur => {
+          assertAdmitted()
+          return { ...cur, clearedSteps: remainingNotices(cur.clearedSteps, l.clearedSteps) }
+        })
+      }
+      if (context.open === undefined) {
+        return lines.length === 0 ? next(e) : next({ ...e, context: [...(e.context ?? []), ...lines] })
+      }
+      return next({ ...e, context: [...(e.context ?? []), ...lines, context.open] })
+    })().catch((error: unknown) => {
+      if (!(error instanceof OwnerChanged)) throw error
+      return passThrough()
     })
+    if (added !== undefined && 'drop' in entered) {
+      const dropped = added
+      // The drop removes this prompt's own input; after an owner change it is not in these rows.
+      await update($, pending, p => {
+        try { assertAdmitted() } catch (error) {
+          if (error instanceof OwnerChanged) return p
+          throw error
+        }
+        return { ...p, inputs: p.inputs.filter(i => i.id !== dropped) }
+      })
+    }
+  } finally {
+    // One publish after every pending write above: supersede, admission, finished tasks, held marks and the drop.
+    // It also runs when intake throws, so an admitted input reaches the snapshot. After an owner change it is
+    // skipped here; publishGate would also skip it, but only after queueing a run.
+    let ownerCurrent = true
+    try { assertAdmitted() } catch { ownerCurrent = false } // any throw means skip; the finally must not throw
+    if (ownerCurrent) await publishGate($, token)
   }
-  // One publish after every pending write above: supersede, admission, finished tasks, held marks and the drop.
-  await publishGate($, token)
   return entered
 }
 

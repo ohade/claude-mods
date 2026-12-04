@@ -105,6 +105,8 @@ export async function publishGate($: EngineInterface, token?: OwnerToken): Promi
     return snapshot
   })
   gateWrites.queue = run.then(() => undefined, error => {
+    // Another session owns the rows now: skipping this owner's publish is correct, not a snapshot failure.
+    if (error instanceof OwnerChanged) { $.ui.log('track: Stop snapshot not published: session owner changed', { to: 'debug' }); return }
     $.ui.log(`track: Stop snapshot unavailable: ${reason(error)}`, { to: 'debug' })
     noteEvent($, 'stop.snapshot_unavailable', {}, turnId)
   })
