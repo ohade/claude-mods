@@ -16,7 +16,7 @@ import { stepReceiptIds, recordWork, ACTIVE_STEP_NUDGE, dueActiveStepNudge } fro
 import { coverInput, noteSeen } from './prompt-flow'
 import { dropFinishedOwners } from './track-tools'
 
-// Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
+// Atom copies: every native file that declares one of these keys uses the same key and default (tests/helpers/architecture.ts).
 const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
 const turn = atom({ plugin: 'track', key: 'turn' } as const, { currentId: null, gatedTurnId: null } as Turn)
 const pending = atom({ plugin: 'track', key: 'pending' } as const, { inputs: [], nextId: 1 } as Pending)

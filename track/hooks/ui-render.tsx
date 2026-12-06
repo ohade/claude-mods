@@ -29,7 +29,7 @@ import { rewindCheck, dropRewound, classifierOn } from './prompt-flow'
 import { HOTKEYS, ROW_INDENT, pulsing, ticking, COMPACT_COLUMNS, HINT, NONE_YET, ALL_CLEARED, regions, SCROLL_FLUSH_MS, pendingScroll, ring, statusGlyph, shade, isPulsing, startPulse, startTick, jump, withdraw, scheduleAutoOpen, renderRestore, clearQuestions, clearSteps, openPane, reorderTrackedSteps } from './pane-actions'
 import type { PrismantisSegment } from './pane-actions'
 
-// Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
+// Atom copies: every native file that declares one of these keys uses the same key and default (tests/helpers/architecture.ts).
 const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
 const pane = atom({ plugin: 'track', key: 'pane' } as const, { isOpen: false, hidden: false, closedByPerson: false } as Pane)
 const flash = atom({ plugin: 'track', key: 'flash' } as const, 0)

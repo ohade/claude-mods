@@ -18,7 +18,7 @@ import { recordTranscriptBaseline, dropRewound, observeResponse, captureResponse
 import { STEPS_LINE, MIDTURN_FRAME, light } from './pane-actions'
 import { dropFinishedOwners } from './track-tools'
 
-// Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
+// Atom copies: every native file that declares one of these keys uses the same key and default (tests/helpers/architecture.ts).
 const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
 const turn = atom({ plugin: 'track', key: 'turn' } as const, { currentId: null, gatedTurnId: null } as Turn)
 const pane = atom({ plugin: 'track', key: 'pane' } as const, { isOpen: false, hidden: false, closedByPerson: false } as Pane)
