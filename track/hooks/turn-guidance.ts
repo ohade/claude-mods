@@ -10,7 +10,7 @@ import { MARK_STEP, TRACK_STEPS, STEP_RESULT, EMPTY_LEDGER, IDLE, noteEvent, fre
 import type { OwnerToken } from './track-state'
 import { publishGate, saveLedger } from './ledger-store'
 
-// Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
+// Atom copies: every native file that declares one of these keys uses the same key and default (tests/helpers/architecture.ts).
 const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
 const turn = atom({ plugin: 'track', key: 'turn' } as const, { currentId: null, gatedTurnId: null } as Turn)
 const activity = atom({ plugin: 'track', key: 'activity' } as const, IDLE)

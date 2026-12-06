@@ -24,7 +24,7 @@ import { ownerChangedResult, restoreOwnerChangedResult } from './session-owner'
 import { coverInput } from './prompt-flow'
 import { reorderTrackedSteps } from './pane-actions'
 
-// Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
+// Atom copies: every native file that declares one of these keys uses the same key and default (tests/helpers/architecture.ts).
 
 // Ohad 2026-11-10 ("Refuse over 90"): a title must fit two pane lines. A longer one is refused
 // before anything is written, and the model resends it shorter.

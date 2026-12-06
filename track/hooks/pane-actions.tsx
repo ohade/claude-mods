@@ -13,7 +13,7 @@ import type { OwnerToken } from './track-state'
 import { publishGate, saveLedger, saveFailureText } from './ledger-store'
 import { renderInstances, pressOwned, ensureOwner } from './session-owner'
 
-// Atom copies: identical to their register.tsx declarations (tests/helpers/architecture.ts).
+// Atom copies: every native file that declares one of these keys uses the same key and default (tests/helpers/architecture.ts).
 const ledger = atom({ plugin: 'track', key: 'ledger' } as const, EMPTY_LEDGER)
 const pane = atom({ plugin: 'track', key: 'pane' } as const, { isOpen: false, hidden: false, closedByPerson: false } as Pane)
 const flash = atom({ plugin: 'track', key: 'flash' } as const, 0)
