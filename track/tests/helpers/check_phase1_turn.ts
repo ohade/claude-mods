@@ -34,7 +34,7 @@ assert.deepEqual(ownerTasksForStep({ ...activity, owners, launchOwners: [{ task:
 assert.deepEqual(ownerTasksForStep({ ...activity, owners }, owned), ['task'], 'legacy map applies without launch row')
 const arrows = ['👉 plan:1: Please answer', '```text', '👉 plan:2: hidden', '```', '~~~', '👉 plan:2: hidden again', '~~~', '👉 plan:1: Duplicate', '👉 unknown: No', '👉 todo:ship it: Confirm'].join('\n')
 assert.deepEqual(waitingArrowIds(arrows, new Set(['plan:1', 'plan:2', 'todo:ship it'])), ['plan:1', 'todo:ship it'], 'fences excluded; known colon-bearing ids retained and deduplicated')
-const freshness: StepFreshness = { turnId: 'current', edits: ['file'], bash: [], steps: [], completed: [{ id: 'done' }], waiting: ['wait'], held: ['untracked_edit'], nudged: [] }
+const freshness: StepFreshness = { turnId: 'current', edits: ['file-1', 'file-2', 'file-3', 'file-4'], bash: [], steps: [], completed: [{ id: 'done' }], waiting: ['wait'], held: ['untracked_edit'], nudged: [] }
 const turn: Turn = { currentId: 'current', gatedTurnId: null, freshness }
 const ledger: Ledger = { v: 1, nextQuestionId: 1, prompts: [], questions: [], steps: [step('done', 'completed'), step('live', 'in_progress', { activeTurnId: 'current' }), step('wait', 'waiting'), step('delegated', 'in_progress', { activeTurnId: 'current', delegated: true }), step('cleared', 'in_progress', { activeTurnId: 'current', cleared: true }), step('old', 'in_progress', { activeTurnId: 'old' })] }
 const candidates = [{ kind: 'premature_completion', id: 'done' }, { kind: 'stale_in_progress', id: 'live', owner_task_ids: [] }, { kind: 'missing_waiting_request', id: 'wait', subject: 'New title' }, { kind: 'untracked_edit' }]

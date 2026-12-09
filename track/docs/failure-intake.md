@@ -71,7 +71,7 @@ gate asked for a step because the turn changed files, while the run denied `trac
 what the gate snapshot held.
 
 With the bundle, the triager compares `identity.loaded` with the landing receipt, then reads
-`turn.freshness`: one or more `edits`, zero `steps`, and the `untracked_edit` kind among
+`turn.freshness`: four or more `edits`, zero `steps`, and the `untracked_edit` kind among
 `gate.candidate_kinds`. The ring of that build showed a `stop.block.module` event with kind
 `untracked_edit` and the turn id; that event ended with unit 3 step C, so on a current build the
 block shows only through the held claims in `claims`. The ring shows event codes and counts, never
