@@ -277,7 +277,7 @@ for (const [kind, reason] of freshnessMessages) {
     const steps: Step[] = edits ? [] : [{ id: 'task:7', source: 'task', subject: 'Finish the change', status, activeTurnId: 'turn-1' }]
     store(on, 'ledger', { ...ledgerOf([]), steps })
     store<Turn>(on, 'turn', { currentId: 'turn-1', gatedTurnId: null, freshness: {
-      turnId: 'turn-1', edits: edits ? ['edit-7'] : [], bash: [], steps: edits ? [] : ['task:7'],
+      turnId: 'turn-1', edits: edits ? ['edit-7', 'edit-8', 'edit-9', 'edit-10'] : [], bash: [], steps: edits ? [] : ['task:7'],
       completed: kind === 'premature_completion' ? [{ id: 'task:7', owner_task_ids: ['worker-7'] }] : [],
       waiting: kind === 'missing_waiting_request' ? ['task:7'] : [],
       response: { turn_id: 'turn-1', request_id: 'fixture-main', arrow_ids: [] }, held: [], nudged: [],
