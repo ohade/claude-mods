@@ -294,7 +294,8 @@ test('a recorded main-turn edit republishes with ledger and pending unchanged', 
   const gate = watch(on)
   const candidates = () => ((JSON.parse(gate.text) as { candidates?: Array<{ kind: string }> }).candidates ?? []).map(row => row.kind)
   const before = { ledger: JSON.stringify(ledger.value), pending: JSON.stringify(pending.value) }
-  await $.tool.call({ tool: 'Edit', tool_use_id: 'edit-call' } as never)
+  // M11: four edits, the fewest that make an untracked-edit candidate.
+  for (let n = 1; n <= 4; n++) await $.tool.call({ tool: 'Edit', tool_use_id: `edit-call-${n}` } as never)
   expect({ ledger: JSON.stringify(ledger.value), pending: JSON.stringify(pending.value) }, 'the edit changes neither atom').toEqual(before)
   // Read before any Stop: only the edit's own record can have published this candidate.
   expect(candidates()).toEqual(['untracked_edit'])
@@ -316,7 +317,8 @@ test('a no-op mark_step after an edit republishes with ledger and pending unchan
   on('classic.Stop', () => ({}))
   const gate = watch(on)
   const candidates = () => ((JSON.parse(gate.text) as { candidates?: Array<{ kind: string }> }).candidates ?? []).map(row => row.kind)
-  await $.tool.call({ tool: 'Edit', tool_use_id: 'edit-call' } as never)
+  // M11: four edits, the fewest that make an untracked-edit candidate.
+  for (let n = 1; n <= 4; n++) await $.tool.call({ tool: 'Edit', tool_use_id: `edit-call-${n}` } as never)
   expect(candidates()).toEqual(['untracked_edit'])
   const before = { ledger: JSON.stringify(ledger.value), pending: JSON.stringify(pending.value) }
   await $.tool.call({ tool: 'mcp__track__mark_step', tool_use_id: 'mark-call', id: 'plan:1', status: 'pending' } as never)

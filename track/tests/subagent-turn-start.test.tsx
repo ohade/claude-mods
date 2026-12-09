@@ -98,7 +98,8 @@ test('P4 a subagent turn does not bind an unbound prompt or question', async ($,
 // TRACK-46 unit 3 step C: stop-gate.py decides from the published candidate; the module returns no block.
 test('P5 the main turn Stop still publishes an edit without a step after a subagent ran inside it', async ($, on) => {
   const fixture = await prepare($, on)
-  await invoke($, 'Edit')
+  // M11: four edits, the fewest that make an untracked-edit candidate.
+  for (let n = 1; n <= 4; n++) await invoke($, 'Edit', { tool_use_id: `Edit-call-${n}` })
   await start($, 'a1', 'ag1')
   await complete($, 'a1', 'ag1')
   await response($)

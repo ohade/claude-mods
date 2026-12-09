@@ -96,6 +96,9 @@ const titledPointer = (rest: string, visible: ReadonlyArray<Pick<Step, 'id' | 's
   return (exact === undefined ? decide((title, pointer) => title.startsWith(pointer)) : exact) ?? undefined
 }
 
+// M11 (Ohad, 2026-12-09): a turn with up to 3 edits and no tracked step is not an untracked-edit stop.
+const UNTRACKED_EDIT_MAX_FREE_EDITS = 3
+
 export const freshnessCandidates = (t: Turn, l: Ledger, a: Activity, withSubjects = true): FreshnessCandidate[] => {
   const fresh = t.freshness?.turnId === t.currentId ? t.freshness : undefined
   const visible = visibleSteps(l.steps)
@@ -109,5 +112,5 @@ export const freshnessCandidates = (t: Turn, l: Ledger, a: Activity, withSubject
   const waiting: FreshnessCandidate[] = visible.filter(step => step.status === 'waiting' && fresh?.waiting.includes(step.id) && !fresh.response?.arrow_ids.includes(step.id))
     .map(step => ({ kind: 'missing_waiting_request', id: step.id, ...(withSubjects && { subject: step.subject }) }))
   // Held kinds stay listed; `held` travels beside them and both Stop paths skip it.
-  return [...completed, ...stale, ...finished, ...waiting, ...(fresh !== undefined && fresh.edits.length > 0 && fresh.steps.length === 0 ? [{ kind: 'untracked_edit' as const }] : [])]
+  return [...completed, ...stale, ...finished, ...waiting, ...(fresh !== undefined && fresh.edits.length > UNTRACKED_EDIT_MAX_FREE_EDITS && fresh.steps.length === 0 ? [{ kind: 'untracked_edit' as const }] : [])]
 }

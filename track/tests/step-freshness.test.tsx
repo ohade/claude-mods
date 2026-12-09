@@ -13,6 +13,10 @@ const EDIT = 'track: this turn changed files but no step was created or marked. 
 const BASH = 'track: this turn ran Bash without a step update; reconcile a step when the command was work.'
 const step = (extra: Partial<Step> = {}): Step => ({ id: 'plan:1', source: 'plan', subject: 'Finish the change', status: 'pending', ...extra })
 const invoke = ($: Engine, tool: string, input: object = {}) => $.tool.call({ tool, tool_use_id: `${tool}-call`, ...input } as never)
+// M11: only a turn with more than 3 edits and no step is an untracked edit, so these fixtures make 4.
+const invokeEdits = async ($: Engine, tool = 'Edit', input: object = {}) => {
+  for (let n = 1; n <= 4; n++) await invoke($, tool, { tool_use_id: `${tool}-call-${n}`, ...input })
+}
 const mark = ($: Engine, status: Step['status'], id = 'plan:1') => invoke($, 'mcp__track__mark_step', { id, status })
 const response = ($: Engine, text = 'The requested work is ready.', extra: object = {}) => $.session.append({
   door: 'response', uuid: '11111111-2222-4333-8444-555555555555',
@@ -143,7 +147,7 @@ for (const tool of ['Edit', 'Write', 'MultiEdit', 'NotebookEdit']) {
     const fixture = await prepare($, on, [])
     fixture.claim.kind = 'untracked_edit'
     fixture.claim.reason = EDIT
-    await invoke($, tool)
+    await invokeEdits($, tool)
     await response($)
     expect(await published($, fixture, 'untracked_edit')).toEqual(['untracked_edit'])
     expect((await stop($)).block).toBeUndefined()
@@ -156,7 +160,7 @@ for (const outcome of ['denied', 'failed', 'subagent'] as const) {
     fixture.claim.kind = 'untracked_edit'
     fixture.claim.reason = EDIT
     fixture.work.value = outcome === 'denied' ? { deny: 'fixture denial' } : outcome === 'failed' ? { result: 'fixture failure', isError: true } : { result: 'fixture success' }
-    await invoke($, 'Edit', outcome === 'subagent' ? { agentId: 'worker' } : {})
+    await invokeEdits($, 'Edit', outcome === 'subagent' ? { agentId: 'worker' } : {})
     await response($)
     expect(fixture.snapshot().candidates).toEqual([])
     expect((await stop($)).block).toBeUndefined()
@@ -191,7 +195,7 @@ for (const receipt of ['track_steps', 'mark_step', 'TaskCreate', 'TaskUpdate', '
     fixture.claim.reason = EDIT
     const inputs = { track_steps: { steps: ['Finish'], replace: true }, mark_step: { id: 'plan:1', status: 'completed' }, TaskCreate: { subject: 'Finish', description: 'Finish' }, TaskUpdate: { taskId: '7', status: 'completed' }, TodoWrite: { todos: [{ content: 'Finish', status: 'pending' }] } }
     await invoke($, receipt.includes('_') ? `mcp__track__${receipt}` : receipt, inputs[receipt])
-    await invoke($, 'Edit')
+    await invokeEdits($, 'Edit')
     await response($)
     expect(fixture.snapshot()).toMatchObject({ v: 2, candidates: [] })
     expect((await stop($)).block).toBeUndefined()
@@ -267,14 +271,14 @@ test('a new turn clears old work receipts and held kinds', async ($, on) => {
   const fixture = await prepare($, on, [])
   fixture.claim.kind = 'untracked_edit'
   fixture.claim.reason = EDIT
-  await invoke($, 'Edit')
+  await invokeEdits($, 'Edit')
   await response($)
   expect(await published($, fixture, 'untracked_edit')).toEqual(['untracked_edit'])
   await $.turn.start({ text: 'Continue', turnId: 't2' } as never)
   fixture.claim.taken = false
   await response($)
   expect((await stop($)).block).toBeUndefined()
-  await invoke($, 'Edit')
+  await invokeEdits($, 'Edit')
   await response($)
   expect(await published($, fixture, 'untracked_edit')).toEqual(['untracked_edit'])
 })
