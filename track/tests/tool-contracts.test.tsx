@@ -43,7 +43,9 @@ test('native tool registration preserves all discovery contracts and its lifecyc
   // the pane shows two lines (Ohad allowed a second line); was 69aaca50…b00e. Then both say a title
   // over 90 characters is refused (Ohad, 2026-11-10: "Refuse over 90"); was b82d99a4…c286.
   // 2026-12-02 (Ohad: task tree and folding, /sidekick; re-pointed for refuter review): track_steps gains task and group; was 1796deb5…7d1a.
-  expect(await checksumOf(canonical(payloads))).toBe('06c1bee3b7840bce720e146bf19340d09ee49e0abdb1a2914e42a59ecd6bc71a')
+  // 2026-12-10 (Ohad approved dev-speed B2; Codex review asked for one ordering sentence): the
+  // track_steps steps instruction lets registration share a batch with independent work; was 06c1bee3…c71a.
+  expect(await checksumOf(canonical(payloads))).toBe('36fe444edfffd704dbd83fe8f14eb60d2fd1b41d77e45d9d86e9c5d54c7d44f8')
   expect(payloads[0]!.inputSchema!.required).toEqual(['summary'])
   expect(payloads[1]!.inputSchema!.required).toEqual(['id', 'status'])
   expect(payloads[3]!.inputSchema!.required).toEqual(['from_session'])
