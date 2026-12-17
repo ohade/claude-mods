@@ -1,7 +1,7 @@
 // FIXTURE: frozen before P2.1 extraction. Real mod handlers, in-memory kit storage/locks.
 import { expect, test } from 'claude-code/testing'
 import { describeCheckpoint } from '../hooks/checkpoint'
-import { atomStore, blobPool, logs, pluginStore } from './kit'
+import { BLOB_TEMP, atomStore, blobPool, logs, pluginStore } from './kit'
 import type { Engine, On } from './kit'
 import type { Baseline } from '../types'
 import { LEGACY_SESSION as ID, legacyLedger, legacyLateStep, legacyCommitOrder, missingBodyError, legacyFallback } from './helpers/legacy_save_cases'
@@ -17,7 +17,7 @@ const setup = (on: On, options: { records?: Record<string, unknown>; baseline?: 
     memory.version++
     return result
   })
-  if (options.fallback) on('process.run', { argv: /blob-fs\.py$/ }, () => ({ deny: legacyFallback }))
+  if (options.fallback) on('fs.write', { path: BLOB_TEMP }, () => ({ deny: legacyFallback }))
   const store = pluginStore(on, options.records)
   const pool = blobPool(on)
   const lines = logs(on)

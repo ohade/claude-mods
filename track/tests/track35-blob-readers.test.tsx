@@ -1,7 +1,7 @@
 // FIXTURE: TRACK-35 U2a. Every session-body reader resolves a v:2 pointer whose ledger lives in
 // a verified blob file, and keeps the raw stored body for rollback, compare-and-set and hashing.
 import { expect, test } from 'claude-code/testing'
-import { EMPTY, atomStore, blobPool, pluginStore, trackCommand } from './kit'
+import { BLOB_TEMP, EMPTY, atomStore, blobPool, pluginStore, trackCommand } from './kit'
 import type { Engine, On } from './kit'
 import { describeCheckpoint } from '../hooks/checkpoint'
 import type { Checkpoint } from '../hooks/checkpoint'
@@ -54,9 +54,14 @@ const setup = (on: On, id: string, records: Record<string, unknown>, files: Map<
   on('fs.read', (_, e) => {
     reads.push(e.path)
     const text = files.get(e.path)
-    return text === undefined ? { deny: `no such file: ${e.path}` } : { value: text }
+    return text === undefined ? { deny: `ENOENT: no such file: ${e.path}` } : { value: text }
   })
-  on('fs.write', (_, e) => { files.set(e.path, String(e.text)); return { value: undefined } })
+  // Blob temp writes belong to the pool beneath, which counts them.
+  on('fs.write', (_, e, next) => {
+    if (BLOB_TEMP.test(e.path)) return next(e)
+    files.set(e.path, String(e.text))
+    return { value: undefined }
+  })
   const pool = blobPool(on, { configDir: CONFIG, files, readProviders: 'external' })
   return { l, store, reads, pool }
 }
@@ -156,7 +161,8 @@ test('an unchanged own save reuses its verified v:2 blob and retains every old b
   expect(receipt.reason).toBeUndefined()
   const saved = store.held.get(`s:${id}`) as Record<string, unknown>
   expect(saved.ledger_blob).toEqual(pointer.ledger_blob)
-  expect(pool.publishes).toBe(1)
+  // The verified blob is already in place, so the save writes no blob file.
+  expect(pool.publishes).toBe(0)
   expect(saved.v).toBe(2)
   expect(Object.hasOwn(saved, 'ledger')).toBe(false)
   const logical = await pool.logical(store, `s:${id}`) as { ledger: { steps: Array<{ subject: string }> } }

@@ -352,14 +352,23 @@ the oldest by the later valid save or closing time; sessions without a usable cl
 Imported history without a valid closing time also sorts last. Capacity eviction can remove
 history before its seven-day expiry, including previously imported history.
 
-If the blob helper or its directory is unavailable, an own-session save may fall back to an
+Track writes each blob itself with Claude Code's file calls: the text goes to a private temp name
+in the blob directory, and one rename moves it to `<checksum>.json`. A blob already in place with
+the same text is reused without a write. Ohad chose this on 2026-12-17 over the old `blob-fs.py`
+helper process, because a host policy can refuse a plugin command whose input names a settings
+file, and a ledger can name one. The rename gives readers no part-written blob, but nothing is
+fsynced, and a file that appears at the same name between Track's check and its rename is
+replaced. `blob-fs.py` remains for the history helpers.
+
+If the blob directory cannot be read or written, an own-session save may fall back to an
 inline v1 body only when the complete replacement fits the same 3 MiB budget. After a successful
 save, a toast says `saved inline because blob storage is unavailable` and gives the cause. This
 fallback skips foreign expiry cleanup, compaction and eviction. It can therefore refuse a save
 that normal verified publication could complete by maintaining CLOSED history. A non-fitting
 fallback stays **Unsaved** and reports both the unavailable cause and capacity failure; it does
-not prune history to hide the failed helper. A rejected publication, invalid receipt, damaged
-blob or failed read-back refuses the save even if an inline body would fit. When publication
+not prune history to hide the failed write. A blob name that cannot be read counts as unavailable
+storage too. A different blob already at the name, a damaged blob or a failed read-back refuses
+the save even if an inline body would fit. When publication
 works again, the next normal save writes a v2 pointer and resumes the existing maintenance policy.
 The fallback still needs a usable lock configuration (see protocol 2 below). An unresolved or
 relative config path refuses the save before saved history or blob files change; it never saves

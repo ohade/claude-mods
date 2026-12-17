@@ -2,7 +2,7 @@
 // guarded re-read and its ordering (item 3c), a re-read that throws after a failed pointer write (item 3e), and
 // the stored saved-index patch for callers that publish no planned index (item 4).
 import { expect, test } from 'claude-code/testing'
-import { atomStore, logs, pluginStore } from './kit'
+import { BLOB_TEMP, atomStore, blobTempChecksum, logs, pluginStore } from './kit'
 import type { Engine, On } from './kit'
 import { describeCheckpoint } from '../hooks/checkpoint'
 
@@ -69,7 +69,7 @@ type Options = {
   beforeLockSpawn?: (request: { argv: readonly string[]; cwd?: string }) => void
   afterPublish?: (checksum: string) => void
 }
-// The blob-fs.py stub publishes into `files` the way the real helper does on success.
+// The file stubs publish into `files` the way the host does: a temp write, then one rename.
 const setup = (on: On, caller: string, records: Record<string, unknown>, files: Map<string, string>, options: Options) => {
   atomStore<any>(on, 'ledger', { v: 1, nextQuestionId: 1, prompts: [], questions: [], steps: [] })
   atomStore(on, 'turn', { currentId: 't1', gatedTurnId: null, eventOrder: 0 })
@@ -82,14 +82,16 @@ const setup = (on: On, caller: string, records: Record<string, unknown>, files: 
     return text === undefined ? { deny: `ENOENT: no such file: ${e.path}` } : { value: text }
   })
   on('fs.write', (_, e) => { files.set(e.path, String(e.text)); return { value: undefined } })
-  on('process.run', { argv: /blob-fs\.py$/ }, async (_, e) => {
-    expect(e.argv.slice(2, 4)).toEqual(['publish', BLOBS])
-    const text = String(e.init?.stdin ?? '')
-    const checksum = e.argv[4]!
+  on('fs.rename', { from: BLOB_TEMP }, async (_, e) => {
+    const text = files.get(e.from)
+    if (text === undefined) return { deny: `ENOENT: no such file: ${e.from}` }
+    const checksum = blobTempChecksum(e.from)
+    expect(e.to).toBe(`${BLOBS}/${checksum}.json`)
     expect(await sha256(text)).toBe(checksum)
-    files.set(`${BLOBS}/${checksum}.json`, text)
+    files.delete(e.from)
+    files.set(e.to, text)
     options.afterPublish?.(checksum)
-    return { value: { exitCode: 0, stdout: `${JSON.stringify({ ok: true, checksum, bytes: utf8(text) })}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: undefined }
   })
   return { store, lines }
 }

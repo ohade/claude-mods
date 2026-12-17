@@ -1,13 +1,11 @@
 // FIXTURE: opt-in blob publication and logical reads in memory. No host filesystem or atomicity proof.
 import { expect, test } from 'claude-code/testing'
-import type { ProcessRunResult } from 'claude-code'
 import { EMPTY, atomStore, blobPool, logs, pluginStore, SESSION } from './kit'
 import type { Engine, On } from './kit'
 import { describeCheckpoint } from '../hooks/checkpoint'
 
 const CONFIG = '/fixture/config'
 const BLOBS = `${CONFIG}/state/track/blobs`
-const HELPER = '/fixture/track/hooks/blob-fs.py'
 const KEY = `s:${SESSION}`
 const LEDGER = {
   v: 1, nextQuestionId: 2, prompts: [], questions: [],
@@ -31,8 +29,9 @@ const outcome = async <T,>(operation: () => Promise<T>) => {
   catch (error) { return { status: 'rejected' as const, message: error instanceof Error ? error.message : String(error) } }
 }
 
-type RecordedEvent = 'env.get' | 'fs.read' | 'process.run'
-type RecordedInput = { name?: string; path?: string; argv?: string[]; init?: { stdin?: string } }
+type RecordedEvent = 'env.get' | 'fs.read' | 'fs.write' | 'fs.rename' | 'fs.remove'
+type RecordedInput = { name?: string; path?: string; text?: string; from?: string; to?: string }
+type RecordedAnswer<T> = { value?: T; deny?: string }
 type Registration = {
   event: RecordedEvent
   matcher: Record<string, RegExp>
@@ -51,17 +50,22 @@ const recordRegistrations = () => {
       const value = input[key as keyof RecordedInput]
       return Array.isArray(value) ? value.some(arg => pattern.test(arg)) : typeof value === 'string' && pattern.test(value)
     }))
-  const invoke = async <T,>(event: RecordedEvent, input: RecordedInput): Promise<T> => {
+  const answer = async <T,>(event: RecordedEvent, input: RecordedInput): Promise<RecordedAnswer<T>> => {
     const matches = matching(event, input)
     expect(matches.length).toBe(1)
-    const result = await matches[0]!.callback(undefined, input) as { value: T }
-    return result.value
+    return await matches[0]!.callback(undefined, input) as RecordedAnswer<T>
   }
-  return { on, matching, invoke }
+  const invoke = async <T,>(event: RecordedEvent, input: RecordedInput): Promise<T | undefined> => (await answer<T>(event, input)).value
+  return { on, matching, answer, invoke }
 }
 
-const invokePublication = (recorded: ReturnType<typeof recordRegistrations>, checksum: string, text: string, dir = BLOBS) =>
-  recorded.invoke<ProcessRunResult>('process.run', { argv: ['python3', HELPER, 'publish', dir, checksum], init: { stdin: text } })
+// The mod's publication: a write to a private temp name, then one rename onto <checksum>.json.
+const tempOf = (checksum: string, dir = BLOBS) => `${dir}/.${checksum}.fixture.tmp`
+const invokePublication = async (recorded: ReturnType<typeof recordRegistrations>, checksum: string, text: string, dir = BLOBS) => {
+  const written = await recorded.answer('fs.write', { path: tempOf(checksum, dir), text })
+  if (written.deny !== undefined) return written
+  return recorded.answer('fs.rename', { from: tempOf(checksum, dir), to: `${dir}/${checksum}.json` })
+}
 
 test('blobPool fixture uses native SHA-256 and UTF-8 bytes for unicode', async () => {
   expect(await sha256('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
@@ -159,9 +163,10 @@ test('FIXTURE blobPool recorded fs callback reads unicode and reports ENOENT for
   const missingPath = `${BLOBS}/${'0'.repeat(64)}.json`
   // Assert registration admission separately: a missing registration cannot prove ENOENT.
   expect(recorded.matching('fs.read', { path: missingPath }).length).toBe(1)
-  const missing = await outcome(() => recorded.invoke('fs.read', { path: missingPath }))
-  expect(missing.status).toBe('rejected')
-  if (missing.status === 'rejected') expect(missing.message).toContain('ENOENT')
+  // A missing blob is denied, as the host rejects the read; a throwing hook would be skipped.
+  const missing = await recorded.answer('fs.read', { path: missingPath })
+  expect(missing.value).toBeUndefined()
+  expect(missing.deny).toContain('ENOENT')
 })
 
 test('FIXTURE blobPool recorded fs callback uses the explicit pool directory', async () => {
@@ -173,74 +178,53 @@ test('FIXTURE blobPool recorded fs callback uses the explicit pool directory', a
   expect(recorded.matching('fs.read', { path: `${BLOBS}/${'1'.repeat(64)}.json` }).length).toBe(0)
 })
 
-test('FIXTURE blobPool recorded publish callback stores a missing blob, returns an exact receipt, and counts calls', async () => {
+test('FIXTURE blobPool recorded publish callbacks store a blob through its temp name and count the writes', async () => {
   const recorded = recordRegistrations()
   const pool = blobPool(recorded.on)
   const fixture = await blobFixture()
   expect(pool.publishes).toBe(0)
-  const first = await invokePublication(recorded, fixture.ref.checksum, fixture.text)
-  expect(first).toMatchObject({ exitCode: 0, stderr: '', isStdoutTruncated: false, isStderrTruncated: false })
-  expect(JSON.parse(first.stdout)).toEqual({ ok: true, checksum: fixture.ref.checksum, bytes: fixture.ref.bytes })
+  expect(await invokePublication(recorded, fixture.ref.checksum, fixture.text)).toEqual({ value: undefined })
   expect([...pool.files]).toEqual([[fixture.path, fixture.text]])
   expect(pool.publishes).toBe(1)
-  // An equal publication is accepted without changing any existing text.
+  // An equal publication renames equal text over the blob and leaves no temp name behind.
   const before = JSON.stringify([...pool.files])
-  const second = await invokePublication(recorded, fixture.ref.checksum, fixture.text)
-  expect(second.exitCode).toBe(0)
-  expect(JSON.parse(second.stdout)).toEqual({ ok: true, checksum: fixture.ref.checksum, bytes: fixture.ref.bytes })
+  expect(await invokePublication(recorded, fixture.ref.checksum, fixture.text)).toEqual({ value: undefined })
   expect(JSON.stringify([...pool.files])).toBe(before)
   expect(pool.publishes).toBe(2)
 })
 
-test('FIXTURE blobPool recorded publish callback uses the explicit pool directory', async () => {
+test('FIXTURE blobPool recorded publish callbacks use the explicit pool directory', async () => {
   const recorded = recordRegistrations()
   const dir = '/fixture/custom-config/state/track/blobs'
   const pool = blobPool(recorded.on, { configDir: '/fixture/custom-config' })
   const fixture = await blobFixture()
-  const result = await invokePublication(recorded, fixture.ref.checksum, fixture.text, dir)
-  expect(result.exitCode).toBe(0)
-  expect(JSON.parse(result.stdout)).toEqual({ ok: true, checksum: fixture.ref.checksum, bytes: fixture.ref.bytes })
+  expect(await invokePublication(recorded, fixture.ref.checksum, fixture.text, dir)).toEqual({ value: undefined })
   expect([...pool.files]).toEqual([[`${dir}/${fixture.ref.checksum}.json`, fixture.text]])
   expect(pool.publishes).toBe(1)
+  expect(recorded.matching('fs.write', { path: tempOf(fixture.ref.checksum) }).length).toBe(0)
 })
 
-for (const existing of ['same-length damaged', 'empty damaged'] as const) {
-  test(`FIXTURE blobPool recorded publish callback refuses ${existing} and preserves it`, async () => {
-    const recorded = recordRegistrations()
-    const pool = blobPool(recorded.on)
-    const fixture = await blobFixture()
-    const damaged = existing === 'empty damaged' ? '' : fixture.text.replace('pending', 'running')
-    if (existing === 'same-length damaged') expect(utf8Bytes(damaged)).toBe(fixture.ref.bytes)
-    pool.files.set(fixture.path, damaged)
-    const before = JSON.stringify([...pool.files])
-    const result = await invokePublication(recorded, fixture.ref.checksum, fixture.text)
-    expect(result.exitCode).not.toBe(0)
-    expect(result.stderr).toMatch(/differ|kept|refus|damag/i)
-    expect(JSON.stringify([...pool.files])).toBe(before)
-    expect(pool.publishes).toBe(1)
-  })
-}
+test('FIXTURE blobPool recorded rename replaces an existing blob, as the host rename does', async () => {
+  const recorded = recordRegistrations()
+  const pool = blobPool(recorded.on)
+  const fixture = await blobFixture()
+  pool.files.set(fixture.path, fixture.text.replace('pending', 'running'))
+  expect(await invokePublication(recorded, fixture.ref.checksum, fixture.text)).toEqual({ value: undefined })
+  expect([...pool.files]).toEqual([[fixture.path, fixture.text]])
+})
 
-for (const invalid of ['wrong checksum', 'uppercase checksum', 'short checksum', 'extra arg', 'missing arg', 'wrong interpreter', 'wrong operation', 'wrong directory'] as const) {
-  test(`FIXTURE blobPool recorded publish callback refuses ${invalid} without changing files`, async () => {
+for (const missing of ['rename', 'remove'] as const) {
+  test(`FIXTURE blobPool recorded ${missing} of a missing temp name is denied without changing files`, async () => {
     const recorded = recordRegistrations()
     const pool = blobPool(recorded.on)
     const fixture = await blobFixture()
     pool.files.set(`${BLOBS}/preserved.json`, 'kept')
-    const argv = ['python3', HELPER, 'publish', BLOBS, fixture.ref.checksum]
-    if (invalid === 'wrong checksum') argv[4] = '0'.repeat(64)
-    if (invalid === 'uppercase checksum') argv[4] = fixture.ref.checksum.toUpperCase()
-    if (invalid === 'short checksum') argv[4] = 'abc'
-    if (invalid === 'extra arg') argv.push('extra')
-    if (invalid === 'missing arg') argv.pop()
-    if (invalid === 'wrong interpreter') argv[0] = 'python'
-    if (invalid === 'wrong operation') argv[2] = 'remove'
-    if (invalid === 'wrong directory') argv[3] = '/fixture/elsewhere'
     const before = JSON.stringify([...pool.files])
-    const result = await recorded.invoke<ProcessRunResult>('process.run', { argv, init: { stdin: fixture.text } })
-    expect(result.exitCode).not.toBe(0)
-    expect(result.stderr).toMatch(/invalid|checksum/i)
-    expect(pool.publishes).toBe(1)
+    const result = missing === 'rename'
+      ? await recorded.answer('fs.rename', { from: tempOf(fixture.ref.checksum), to: fixture.path })
+      : await recorded.answer('fs.remove', { path: tempOf(fixture.ref.checksum) })
+    expect(result.deny).toContain('ENOENT')
+    expect(pool.publishes).toBe(0)
     expect(JSON.stringify([...pool.files])).toBe(before)
   })
 }
@@ -255,8 +239,13 @@ for (const enabled of [false, true]) test(`FIXTURE blobPool recorded matchers ig
     ['fs.read', { path: '/fixture/unrelated.json' }],
     ['fs.read', { path: `${BLOBS}-sibling/${'0'.repeat(64)}.json` }],
     ['fs.read', { path: `${BLOBS}/../${'0'.repeat(64)}.json` }],
-    ['process.run', { argv: ['fixture-unrelated-command'] }],
-    ['process.run', { argv: ['python3', '/fixture/track/hooks/not-blob-fs.py', 'publish', BLOBS, '0'.repeat(64)] }],
+    ['fs.write', { path: '/fixture/unrelated.json', text: 'x' }],
+    ['fs.write', { path: `${BLOBS}/${'0'.repeat(64)}.json`, text: 'x' }],
+    ['fs.write', { path: `${BLOBS}/.${'0'.repeat(63)}.x.tmp`, text: 'x' }],
+    ['fs.write', { path: `${BLOBS}-sibling/.${'0'.repeat(64)}.x.tmp`, text: 'x' }],
+    ['fs.rename', { from: '/fixture/unrelated.json', to: `${BLOBS}/${'0'.repeat(64)}.json` }],
+    ['fs.rename', { from: tempOf('0'.repeat(64)), to: '/fixture/unrelated.json' }],
+    ['fs.remove', { path: `${BLOBS}/${'0'.repeat(64)}.json` }],
   ]
   for (const [event, input] of requests) expect(recorded.matching(event, input).length).toBe(0)
   if (pool !== undefined) {
@@ -344,8 +333,9 @@ for (const [index, configDir] of [undefined, CUSTOM_CONFIG].entries()) {
     expect(receipt.open_steps).toEqual([{ id: 'plan:1', status: 'in_progress', subject: 'café 🚀' }])
     expect(memory.value.questions.map((question: { head: string }) => question.head)).toEqual(['Saved question'])
     expect(memory.value.steps.map((step: { subject: string }) => step.subject)).toEqual(['café 🚀'])
-    expect(pool.publishes).toBe(1)
     // TRACK-35 (2026-10-23): a full-content no-op resume reuses the verified prior blob text.
+    // That blob is already in place, so the save writes no blob file.
+    expect(pool.publishes).toBe(0)
     const expectedLedger = integrationLedger(session)
     const ownPath = await expectOwnPublication(pool, store, session, expectedLedger, blobDir)
     expect(ownPath).toBe(seededPath)
@@ -448,7 +438,8 @@ for (const [index, damage] of ['same-length', 'empty'].entries()) {
     const receipt = await checkpoint($, caller)
     expect(receipt.reason).toBeUndefined()
     expect(receipt.ok).toBe(true)
-    expect(pool.publishes).toBe(3)
+    // The caller's own blob and the second body are written; the damaged blob is refused before any write.
+    expect(pool.publishes).toBe(2)
     const expectedLedger = { ...EMPTY, session_id: caller }
     const ownPath = await expectOwnPublication(pool, store, caller, expectedLedger, BLOBS)
     expect(lines.some(line => line.startsWith(`track: compaction keeps ${seeded.big}:`))).toBe(true)
@@ -478,11 +469,7 @@ test('FIXTURE blobPool shares a supplied file map without copying or losing seed
   const text = JSON.stringify(ledger)
   const ref = { checksum: await sha256(text), bytes: utf8Bytes(text) }
   const fixture = await blobFixture(text)
-  const receipt = await invokePublication(recorded, ref.checksum, text)
-  expect(receipt).toEqual({
-    exitCode: 0, stdout: `${JSON.stringify({ ok: true, ...ref })}\n`, stderr: '',
-    isStdoutTruncated: false, isStderrTruncated: false,
-  })
+  expect(await invokePublication(recorded, ref.checksum, text)).toEqual({ value: undefined })
   expect(files.get(`${BLOBS}/${ref.checksum}.json`)).toBe(text)
   expect(files.get('/backup.json')).toBe('{"backup":true}')
   expect(files.get('/sentinel.txt')).toBe(sentinel)
@@ -495,7 +482,7 @@ test('FIXTURE blobPool shares a supplied file map without copying or losing seed
   expect(JSON.stringify(store.held.get(KEY))).toBe(before)
 })
 
-test('FIXTURE blobPool external read providers register only its real publisher', async () => {
+test('FIXTURE blobPool external read providers register only its publication callbacks', async () => {
   const recorded = recordRegistrations()
   const files = new Map<string, string>([['/backup.json', 'kept café 🚀']])
   const options = { configDir: CONFIG, files, readProviders: 'external' as const }
@@ -504,12 +491,9 @@ test('FIXTURE blobPool external read providers register only its real publisher'
   expect(recorded.matching('env.get', { name: 'CLAUDE_CONFIG_DIR' }).length).toBe(0)
   expect(recorded.matching('env.get', { name: 'HOME' }).length).toBe(0)
   expect(recorded.matching('fs.read', { path: fixture.path }).length).toBe(0)
-  expect(recorded.matching('process.run', { argv: ['python3', HELPER, 'publish', BLOBS, fixture.ref.checksum] }).length).toBe(1)
-  const receipt = await invokePublication(recorded, fixture.ref.checksum, fixture.text)
-  expect(receipt).toEqual({
-    exitCode: 0, stdout: `${JSON.stringify({ ok: true, ...fixture.ref })}\n`, stderr: '',
-    isStdoutTruncated: false, isStderrTruncated: false,
-  })
+  expect(recorded.matching('fs.write', { path: tempOf(fixture.ref.checksum), text: fixture.text }).length).toBe(1)
+  expect(recorded.matching('fs.rename', { from: tempOf(fixture.ref.checksum), to: fixture.path }).length).toBe(1)
+  expect(await invokePublication(recorded, fixture.ref.checksum, fixture.text)).toEqual({ value: undefined })
   expect(files.get(fixture.path)).toBe(fixture.text)
   expect(files.get('/backup.json')).toBe('kept café 🚀')
   expect(files.size).toBe(2)

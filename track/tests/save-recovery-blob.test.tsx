@@ -1,7 +1,7 @@
 // FIXTURE: a failed v:2 save whose rollback is refused stays pending; the next resume retries it. These
 // cases damage the previous blob file in between. Real handlers, store and blob pool in memory.
 import { expect, mock, test } from 'claude-code/testing'
-import { EMPTY, TX_REQUEST, atomStore, blobPool, logs, pluginStore } from './kit'
+import { BLOB_TEMP, EMPTY, TX_REQUEST, atomStore, blobPool, logs, pluginStore } from './kit'
 import type { Engine, On } from './kit'
 import { describeCheckpoint } from '../hooks/checkpoint'
 import type { Ledger } from '../types'
@@ -38,7 +38,8 @@ const pendingRecovery = async ($: Engine, on: On) => {
 
     return text === undefined ? { deny: `ENOENT: missing blob ${e.path}` } : { value: text }
   })
-  on('fs.write', (_, e, next) => TX_REQUEST.test(e.path) ? next(e) : { value: undefined })
+  // Writer-lock completion requests and blob temp writes belong to the kit's fixtures beneath.
+  on('fs.write', (_, e, next) => TX_REQUEST.test(e.path) || BLOB_TEMP.test(e.path) ? next(e) : { value: undefined })
   const pool = blobPool(on, { files, readProviders: 'external' })
   on('store.set', { key: /^(?:s:|h:|saved$)/ }, async (_, e, next) => {
     if (e.key === controls.refuseRollbackKey && controls.failKey === '') {

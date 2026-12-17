@@ -144,6 +144,9 @@ async function queuePublish($: EngineInterface, token: OwnerToken | undefined, i
 export const blobFailure = (detail: string, cause?: unknown): Error =>
   new Error(`saved history blob is missing or damaged (${detail}); pointer was kept`, cause === undefined ? undefined : { cause })
 
+// A blob read that rejects with ENOENT found no file.
+const isMissingFile = (error: unknown): boolean => reason(error).includes('ENOENT')
+
 export function blobFs($: EngineInterface): BlobFs {
   return ({
   read: async path => {
@@ -151,7 +154,7 @@ export function blobFs($: EngineInterface): BlobFs {
     // failure keeps its cause. Either way the caller fails closed with the pointer kept.
     try { return await $.fs.read(path) as string }
     catch (error) {
-      if (reason(error).includes('ENOENT')) return undefined
+      if (isMissingFile(error)) return undefined
       throw blobFailure('blob unreadable', error)
     }
   },
@@ -261,9 +264,15 @@ export function probeGuard($: EngineInterface, context: WriteContext) {
 }
 
 export type Publication = { unavailable: string } | { rejected: string } | undefined
-// Publishes `text` through blob-fs.py and reads it back. `unavailable` means the
-// helper or the blob directory is unavailable, so no later candidate can work;
+// Publishes `text` as <checksum>.json with Claude Code's own file calls and reads
+// it back. The text goes to a private temp name and one rename moves it into
+// place, so a reader never meets a part-written blob. `unavailable` means the
+// blob directory cannot be read or written, so no later candidate can work;
 // `rejected` keeps only this candidate.
+// Ohad's choice, 2026-12-17: no helper process. A host policy can refuse a
+// plugin command whose input names a settings file, and a ledger may name one.
+// The cost he accepted: no fsync, and the rename replaces a file that appears at
+// the name between the read below and the rename.
 export async function publishLedgerBlob($: EngineInterface, context: WriteContext, text: string, ref: { checksum: string; bytes: number }): Promise<Publication> {
   assertWriteOpen(context)
   let config: string | undefined
@@ -271,21 +280,31 @@ export async function publishLedgerBlob($: EngineInterface, context: WriteContex
   catch (error) { return { unavailable: `blob directory unavailable: ${reason(error)}` } }
   if (!config?.startsWith('/')) return { unavailable: 'blob directory unavailable' }
   const dir = `${config}/state/track/blobs`
-  let result: Awaited<ReturnType<EngineInterface['process']['run']>>
-  try {
-    result = await $.process.run(['python3', `${$.plugin.root}/hooks/blob-fs.py`, 'publish', dir, ref.checksum],
-      { stdin: text, timeoutMs: 10000, env: { CLAUDE_CONFIG_DIR: config } })
-  } catch (error) { context.tainted = true; return { unavailable: `blob helper unavailable: ${reason(error)}` } }
-  if (result.exitCode !== 0 || result.isStdoutTruncated === true || result.isStderrTruncated === true) {
-    context.tainted = true
-    return { rejected: `blob helper exit ${result.exitCode}${result.stderr.trim() === '' ? '' : `: ${result.stderr.trim()}`}` }
+  const path = `${dir}/${ref.checksum}.json`
+  // A read refused for any reason but a missing file means the blob folder cannot be used,
+  // as a refused helper process did: the save may go inline rather than fail.
+  let existing: string | undefined
+  try { existing = await $.fs.read(path) as string }
+  catch (error) {
+    if (!isMissingFile(error)) { context.tainted = true; return { unavailable: `blob read unavailable: ${reason(error)}` } }
   }
-  let receipt: { ok?: unknown; checksum?: unknown; bytes?: unknown } | null
-  try { receipt = JSON.parse(result.stdout) }
-  catch { context.tainted = true; return { rejected: 'blob helper receipt is not JSON' } }
-  if (receipt?.ok !== true || receipt.checksum !== ref.checksum || receipt.bytes !== ref.bytes) {
+  if (existing === undefined) {
+    const temp = `${dir}/.${ref.checksum}.${crypto.randomUUID()}.tmp`
+    try {
+      await $.fs.write(temp, text)
+      await $.fs.rename(temp, path)
+    } catch (error) {
+      context.tainted = true
+      // The temp name is this call's own; a write that never landed leaves nothing to remove.
+      try { await $.fs.remove(temp) }
+      catch (cleanup) {
+        if (!isMissingFile(cleanup)) $.ui.log(`track: blob temp ${temp} was not removed: ${reason(cleanup)}`, { to: 'debug' })
+      }
+      return { unavailable: `blob write unavailable: ${reason(error)}` }
+    }
+  } else if (existing !== text) {
     context.tainted = true
-    return { rejected: 'blob helper receipt does not match the ledger' }
+    return { rejected: 'existing blob differs from the ledger; it was kept' }
   }
   try {
     if (await readBlob(blobFs($), dir, ref) !== text) {

@@ -380,6 +380,11 @@ export const logs = (on: On) => {
   return lines
 }
 
+// The temp name the mod writes a blob under before it renames the blob into place:
+// `.<checksum>.<id>.tmp` in the blob folder.
+export const BLOB_TEMP = /\/state\/track\/blobs\/\.[0-9a-f]{64}\.[^/]+\.tmp$/
+export const blobTempChecksum = (path: string): string => path.slice(path.lastIndexOf('/') + 2).split('.')[0] ?? ''
+
 // FIXTURE: opt-in blob storage and publication in memory, not host filesystem atomicity.
 export const blobPool = (on: On, options: { configDir?: string; files?: Map<string, string>; readProviders?: 'pool' | 'external' } = {}) => {
   // 2026-10-23: caller fixtures can own a seeded Map and its read observers.
@@ -387,7 +392,6 @@ export const blobPool = (on: On, options: { configDir?: string; files?: Map<stri
   const configDir = options.configDir ?? '/fixture/config'
   const dir = `${configDir}/state/track/blobs`
   const checksumPattern = /^[0-9a-f]{64}$/
-  const helperPattern = /\/hooks\/blob-fs\.py$/
   const escapedDir = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const encoder = new TextEncoder()
   const digest = async (text: string) => {
@@ -395,34 +399,36 @@ export const blobPool = (on: On, options: { configDir?: string; files?: Map<stri
     const hash = await crypto.subtle.digest('SHA-256', bytes)
     return { checksum: Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join(''), bytes: bytes.length }
   }
+  // The mod's own publication: one write to a private temp name, then one rename onto
+  // <checksum>.json that replaces whatever is there, as $.fs.rename does.
+  const tempPattern = new RegExp(`^${escapedDir}/\\.[0-9a-f]{64}\\.[^/]+\\.tmp$`)
+  const blobPattern = new RegExp(`^${escapedDir}/[0-9a-f]{64}\\.json$`)
+  // Publications are the temp writes that reach the pool.
   let publishCalls = 0
-  const answer = (exitCode: number, stdout: string, stderr = '') => ({
-    value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
-  })
   if (options.readProviders !== 'external') {
     on('env.get', { name: /^CLAUDE_CONFIG_DIR$/ }, () => ({ value: configDir }))
     on('env.get', { name: /^HOME$/ }, () => ({ value: undefined }))
-    on('fs.read', { path: new RegExp(`^${escapedDir}/[0-9a-f]{64}\\.json$`) }, (_, e) => {
+    on('fs.read', { path: blobPattern }, (_, e) => {
       const text = files.get(e.path)
-      if (text === undefined) throw new Error(`ENOENT: missing blob ${e.path}`)
-      return { value: text }
+      // A missing blob rejects the read the way the host does; a hook that throws is skipped instead.
+      return text === undefined ? { deny: `ENOENT: missing blob ${e.path}` } : { value: text }
     })
   }
-  on('process.run', { argv: helperPattern }, async (_, e) => {
+  on('fs.write', { path: tempPattern }, (_, e) => {
     publishCalls++
-    const [interpreter, helper, operation, poolDir, checksum] = e.argv
-    const text = e.init?.stdin
-    if (e.argv.length !== 5 || interpreter !== 'python3' || helper === undefined || !helperPattern.test(helper)
-      || operation !== 'publish' || poolDir !== dir || checksum === undefined || !checksumPattern.test(checksum) || typeof text !== 'string') {
-      return answer(1, '', 'invalid blob publication request')
-    }
-    const ref = await digest(text)
-    if (ref.checksum !== checksum) return answer(1, '', 'blob checksum differs from stdin')
-    const path = `${dir}/${checksum}.json`
-    const existing = files.get(path)
-    if (existing !== undefined && existing !== text) return answer(1, '', 'existing blob differs; refused and kept')
-    if (existing === undefined) files.set(path, text)
-    return answer(0, `${JSON.stringify({ ok: true, ...ref })}\n`)
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('fs.rename', { from: tempPattern, to: blobPattern }, (_, e) => {
+    const text = files.get(e.from)
+    if (text === undefined) return { deny: `ENOENT: missing temp blob ${e.from}` }
+    files.delete(e.from)
+    files.set(e.to, text)
+    return { value: undefined }
+  })
+  on('fs.remove', { path: tempPattern }, (_, e) => {
+    if (!files.delete(e.path)) return { deny: `ENOENT: missing temp blob ${e.path}` }
+    return { value: undefined }
   })
 
   return {

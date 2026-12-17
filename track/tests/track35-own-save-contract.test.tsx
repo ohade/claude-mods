@@ -1,7 +1,7 @@
 // FIXTURE: TRACK-35 own-save contracts, frozen before product S. The real blobPool and
 // pluginStore providers run beneath SDK middleware. This is not host atomicity or LIVE proof.
 import { expect, test } from 'claude-code/testing'
-import { EMPTY, TX_REQUEST, atomStore, blobPool, logs, pluginStore } from './kit'
+import { BLOB_TEMP, EMPTY, TX_REQUEST, atomStore, blobPool, blobTempChecksum, logs, pluginStore } from './kit'
 import type { Engine, On } from './kit'
 import { describeCheckpoint } from '../hooks/checkpoint'
 import type { Ledger } from '../types'
@@ -9,7 +9,7 @@ import type { Ledger } from '../types'
 const CONFIG = '/fixture/config'
 const BLOBS = `${CONFIG}/state/track/blobs`
 const GENERATION = '99999999-8888-4777-8666-555555555555'
-const UNAVAILABLE = 'fixture blob helper unavailable'
+const UNAVAILABLE = 'fixture blob storage unavailable'
 const SENTINEL = `${BLOBS}/${'f'.repeat(64)}.json`
 const SENTINEL_TEXT = 'original blob sentinel: café 🧭'
 const encoder = new TextEncoder()
@@ -52,34 +52,39 @@ const localStep = (id: string): Ledger['steps'][number] => ({
 })
 
 const setup = (on: On, id: string, expected: Ledger, records: Record<string, unknown> = {}, files = new Map<string, string>(), guardStates: Record<string, 'live' | 'closed'> = {}) => {
-  const controls = { mode: 'ok' as 'ok' | 'unavailable' | 'exit' | 'truncated' | 'receipt' | 'readback', config: true, failKey: '', refuseRollbackKey: '', applied: 0, lastPath: '',
+  const controls = { mode: 'ok' as 'ok' | 'unavailable' | 'differs' | 'readback' | 'readRefused' | 'renameRefused' | 'cleanupRefused', config: true, failKey: '', refuseRollbackKey: '', applied: 0, lastPath: '',
     beforeSet: undefined as ((key: string, value: unknown) => Promise<void>) | undefined }
   const observed: Array<{ checksum: string; text: string }> = []
   const storeWrites: string[] = []
   const storeAttempts: string[] = []
   // Different matchers are required: registrations nest in order, first outermost.
-  on('process.run', { argv: /blob-fs\.py$/ }, async (_, e, next) => {
-    const text = String(e.init?.stdin ?? '')
-    observed.push({ checksum: e.argv[4] ?? '', text })
+  // `unavailable` refuses the blob's temp write; `differs` serves another text at a blob name
+  // that holds none yet; `readback` changes the published blob when it is read back;
+  // `readRefused` refuses reading a blob name that holds none; `renameRefused` refuses the
+  // rename into place; `cleanupRefused` also refuses removing the temp file that leaves.
+  on('fs.write', { path: BLOB_TEMP }, async (_, e, next) => {
+    observed.push({ checksum: blobTempChecksum(e.path), text: e.text })
     if (controls.mode === 'unavailable') return { deny: UNAVAILABLE }
     const result = await next(e)
-    if (result.deny !== undefined) return result
-    if (result.value.exitCode === 0) controls.lastPath = `${BLOBS}/${await sha256(text)}.json`
-    if (controls.mode === 'exit') return { ...result, value: { ...result.value, exitCode: 1, stderr: 'fixture helper exit fault' } }
-    if (controls.mode === 'truncated') return { ...result, value: { ...result.value, isStdoutTruncated: true } }
-    if (controls.mode === 'receipt') return { ...result, value: { ...result.value, stdout: JSON.stringify({ ok: true, checksum: '0'.repeat(64), bytes: utf8(text) + 1 }) } }
+    if (result.deny === undefined) controls.lastPath = `${BLOBS}/${await sha256(e.text)}.json`
     return result
   })
+  on('fs.rename', { from: BLOB_TEMP }, (_, e, next) =>
+    controls.mode === 'renameRefused' || controls.mode === 'cleanupRefused' ? { deny: 'fixture blob rename refused' } : next(e))
+  on('fs.remove', { path: BLOB_TEMP }, (_, e, next) =>
+    controls.mode === 'cleanupRefused' ? { deny: `EACCES: permission denied, unlink '${e.path}'` } : next(e))
   on('env.get', (_, e) => ({ value: controls.config && e.name === 'CLAUDE_CONFIG_DIR' ? CONFIG : undefined }))
   on('fs.read', (_, e) => {
     const text = files.get(e.path)
+    if (text === undefined && controls.mode === 'differs' && e.path.startsWith(`${BLOBS}/`)) return { value: 'a different blob' }
+    if (text === undefined && controls.mode === 'readRefused' && e.path.startsWith(`${BLOBS}/`)) return { deny: `EACCES: permission denied, open '${e.path}'` }
     if (text === undefined) return { deny: `ENOENT: missing blob ${e.path}` }
     if (controls.mode === 'readback' && e.path === controls.lastPath) return { value: `${text.slice(0, -1)}!` }
     return { value: text }
   })
-  // Writer-lock completion requests belong to the kit's lock fixture beneath.
+  // Writer-lock completion requests and blob temp writes belong to the kit's fixtures beneath.
   on('fs.write', (_, e, next) => {
-    if (TX_REQUEST.test(e.path)) return next(e)
+    if (TX_REQUEST.test(e.path) || BLOB_TEMP.test(e.path)) return next(e)
     files.set(e.path, String(e.text))
     return { value: undefined }
   })
@@ -198,23 +203,22 @@ const expectRefusedBeforeLock = async (fixture: ReturnType<typeof setup>, receip
 const middlewarePin = { plugins: [{ name: 'fixture-pin', register(on: On) {
   on('tool.call', { tool: /^fixture__track35_blob_pin$/ }, async capability => {
     const id = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000200'
-    const helper = '/fixture/track/hooks/blob-fs.py'
     const pool = '/fixture/config/state/track/blobs'
     const text = JSON.stringify({ message: 'café 🧭', session_id: id })
     const bytes = new TextEncoder().encode(text)
     const checksum = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('')
-    const ref = { checksum, bytes: bytes.length }
-    const request = { argv: ['python3', helper, 'publish', pool, ref.checksum], init: { stdin: text } }
+    const temp = `${pool}/.${checksum}.pin.tmp`
     try {
-      const value = await capability.process.run(request.argv, request.init)
-      return { result: JSON.stringify({ status: 'fulfilled', value }) }
+      await capability.fs.write(temp, text)
+      await capability.fs.rename(temp, `${pool}/${checksum}.json`)
+      return { result: JSON.stringify({ status: 'fulfilled' }) }
     } catch (error) {
       return { result: JSON.stringify({ status: 'rejected', reason: error instanceof Error ? error.message : String(error) }) }
     }
   })
 } }] }
 
-test('FIXTURE own-save 200: native SDK middleware composes the real blobPool, refusal and restored helper', middlewarePin, async ($, on) => {
+test('FIXTURE own-save 200: native SDK middleware composes the real blobPool, refusal and restored blob storage', middlewarePin, async ($, on) => {
   const id = idOf(200)
   const fixture = setup(on, id, { ...EMPTY, session_id: id })
   const text = JSON.stringify({ message: 'café 🧭', session_id: id })
@@ -222,8 +226,6 @@ test('FIXTURE own-save 200: native SDK middleware composes the real blobPool, re
   const publish = async () => JSON.parse(String((await $.tool.call({ tool: 'fixture__track35_blob_pin' } as never)).result))
   const first = await publish()
   expect(first.status).toBe('fulfilled')
-  expect(first.value).toEqual({ exitCode: 0, stdout: `${JSON.stringify({ ok: true, ...ref })}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false })
-  expect(JSON.parse(first.value.stdout)).toEqual({ ok: true, ...ref })
   const expectedFiles = new Map([[`${BLOBS}/${ref.checksum}.json`, text]])
   await expectFiles(fixture.files, expectedFiles)
   expect(fixture.pool.files).toBe(fixture.files)
@@ -242,7 +244,7 @@ test('FIXTURE own-save 200: native SDK middleware composes the real blobPool, re
 })
 
 for (const [family, kind] of [[201, 'empty'], [202, 'small Unicode'], [203, 'over 16KiB bounded']] as const) {
-  test(`FIXTURE own-save ${family}: available helper publishes ${kind} full rows as v:2`, async ($, on) => {
+  test(`FIXTURE own-save ${family}: available blob storage publishes ${kind} full rows as v:2`, async ($, on) => {
     const id = idOf(family)
     const expected = family === 201 ? { ...EMPTY, session_id: id } : family === 203 ? largeLedgerFor(id) : ledgerFor(id)
     const fixture = setup(on, id, expected)
@@ -261,16 +263,98 @@ for (const [family, kind] of [[201, 'empty'], [202, 'small Unicode'], [203, 'ove
   })
 }
 
-for (const family of [204, 206] as const) {
-  test(`FIXTURE own-save ${family}: unavailable helper or directory saves inline without pruning and retries v:2`, async ($, on) => {
+// An unchanged ledger whose blob is already in place needs no blob write, so refused blob
+// writes leave its save a v:2 pointer with no inline notice.
+test('FIXTURE own-save 206: an unchanged save reuses its blob in place while blob writes are refused', async ($, on) => {
+  const id = idOf(206)
+  const expected = ledgerFor(id)
+  const files = new Map<string, string>()
+  const seeded = await seedPointer(id, expected, files)
+  const originalFiles = new Map(files)
+  const fixture = setup(on, id, expected, seeded.records, files)
+  fixture.controls.mode = 'unavailable'
+  const receipt = await checkpoint($, id)
+  expect(receipt).toMatchObject({ v: 1, ok: true, source_session: id })
+  expect(receipt.reason).toBeUndefined()
+  const raw = fixture.store.held.get(`s:${id}`) as Record<string, unknown>
+  expect(raw.v).toBe(2)
+  expect(raw.ledger_blob).toEqual(seeded.pointer.ledger_blob)
+  await expectRows((await fixture.pool.logical(fixture.store, `s:${id}`) as { ledger: Ledger }).ledger, expected)
+  expect(fixture.lines.some(line => line.includes('saved inline'))).toBe(false)
+  expect(fixture.observed).toEqual([])
+  expect(fixture.pool.publishes).toBe(0)
+  await expectFiles(files, originalFiles)
+})
+
+// A changed ledger over a saved v:2 body needs a new blob; refused blob writes save it inline,
+// and the next save with working storage returns it to a v:2 pointer.
+test('FIXTURE own-save 219: a changed ledger over a v:2 body saves inline while blob writes are refused, then retries v:2', async ($, on) => {
+  const id = idOf(219)
+  const prior = ledgerFor(id)
+  const current: Ledger = { ...prior, steps: [...prior.steps, localStep(id)] }
+  const files = new Map<string, string>()
+  const seeded = await seedPointer(id, prior, files)
+  const originalFiles = new Map(files)
+  const fixture = setup(on, id, current, seeded.records, files)
+  atomStore(on, 'durability', { isUnsaved: false, reason: '', memorySession: id,
+    baseline: { session_id: id, ledger: prior, checkpoint: seeded.head.checkpoint, generation: GENERATION } })
+  fixture.controls.mode = 'unavailable'
+  const receipt = await checkpoint($, id)
+  expect(receipt).toMatchObject({ v: 1, ok: true, source_session: id })
+  expect(receipt.reason).toBeUndefined()
+  const raw = fixture.store.held.get(`s:${id}`) as Record<string, any>
+  expect(raw.v).toBe(1)
+  expect(Object.hasOwn(raw, 'ledger_blob')).toBe(false)
+  await expectRows(raw.ledger, current)
+  expect(fixture.lines.some(line => line.includes('saved inline') && line.includes('blob write unavailable'))).toBe(true)
+  expect(fixture.observed).toHaveLength(1)
+  expect(fixture.pool.publishes).toBe(0)
+  await expectFiles(files, originalFiles)
+  fixture.controls.mode = 'ok'
+  const candidate = await expectOwnV2(fixture, id, current, await checkpoint($, id))
+  expect(fixture.pool.publishes).toBe(1)
+  await expectFiles(files, new Map([...originalFiles, [candidate.path, candidate.text]]))
+})
+
+// A refused rename or a refused read of the blob folder makes blob storage unavailable, so the
+// save goes inline. The temp file a refused rename leaves is removed, or reported when it cannot be.
+for (const [family, mode, cause] of [
+  [211, 'renameRefused', 'blob write unavailable'],
+  [212, 'cleanupRefused', 'blob write unavailable'],
+  [218, 'readRefused', 'blob read unavailable'],
+] as const) {
+  test(`FIXTURE own-save ${family}: ${mode} saves inline and leaves no unreported temp file`, async ($, on) => {
     const id = idOf(family)
-    const expected = family === 206 ? ledgerFor(id) : { ...EMPTY, session_id: id }
+    const expected = { ...EMPTY, session_id: id }
+    const files = new Map([[SENTINEL, SENTINEL_TEXT]])
+    const fixture = setup(on, id, expected, undefined, files)
+    fixture.controls.mode = mode
+    const receipt = await checkpoint($, id)
+    expect(receipt.ok).toBe(true)
+    expect(receipt.reason).toBeUndefined()
+    expect((fixture.store.held.get(`s:${id}`) as { v?: number }).v).toBe(1)
+    expect(fixture.lines.some(line => line.includes('saved inline') && line.includes(cause))).toBe(true)
+    expect(fixture.pool.publishes).toBe(mode === 'readRefused' ? 0 : 1)
+    const temps = [...files.keys()].filter(path => BLOB_TEMP.test(path))
+    const unremoved = fixture.lines.filter(line => line.includes('was not removed'))
+    expect(temps).toHaveLength(mode === 'cleanupRefused' ? 1 : 0)
+    expect(unremoved).toHaveLength(mode === 'cleanupRefused' ? 1 : 0)
+    if (mode === 'cleanupRefused') {
+      expect(unremoved[0]).toContain(`track: blob temp ${temps[0]} was not removed: `)
+      expect(unremoved[0]).toContain('EACCES')
+    }
+  })
+}
+
+for (const family of [204] as const) {
+  test(`FIXTURE own-save ${family}: unavailable blob storage or directory saves inline without pruning and retries v:2`, async ($, on) => {
+    const id = idOf(family)
+    const expected = { ...EMPTY, session_id: id }
     const files = new Map<string, string>()
-    const seeded = family === 206 ? await seedPointer(id, expected, files) : undefined
     const originalFiles = new Map(files)
-    const fixture = setup(on, id, expected, seeded?.records, files)
+    const fixture = setup(on, id, expected, undefined, files)
     fixture.controls.mode = 'unavailable'
-    const cause = 'blob helper unavailable'
+    const cause = 'blob write unavailable'
     const receipt = await checkpoint($, id)
     expect(receipt.ok).toBe(true)
     expect(receipt).toMatchObject({ v: 1, source_session: id, counts: { questions: expected.questions.length, answers: 0, steps: expected.steps.length } })
@@ -342,7 +426,7 @@ for (const family of [208] as const) {
     const files = new Map([[SENTINEL, SENTINEL_TEXT]])
     const fixture = setup(on, id, expected, history.records, files, history.guardStates)
     fixture.controls.mode = 'unavailable'
-    const cause = 'blob helper unavailable'
+    const cause = 'blob write unavailable'
     const failed = await checkpoint($, id)
     expect(failed.ok).toBe(false)
     expect(failed.reason).toContain(cause)
@@ -399,9 +483,7 @@ const quietHistory = (family: number) => {
   }
 }
 for (const [family, mode, cause] of [
-  [210, 'exit', 'blob helper exit 1'],
-  [211, 'truncated', 'blob helper exit 0'],
-  [212, 'receipt', 'blob helper receipt does not match the ledger'],
+  [210, 'differs', 'existing blob differs from the ledger; it was kept'],
   [213, 'readback', 'published blob does not match the ledger'],
 ] as const) {
   test(`FIXTURE own-save ${family}: ${mode} integrity rejection refuses inline substitution and retries real v:2`, async ($, on) => {
@@ -419,11 +501,14 @@ for (const [family, mode, cause] of [
     expectNoOwn(fixture, id)
     await expectRecords(fixture, history)
     await expectRows(fixture.memory.value, expected)
-    expect(fixture.pool.publishes).toBe(1)
-    await expectFiles(files, new Map([[SENTINEL, SENTINEL_TEXT], [candidate.path, candidate.text]]))
+    // A different text at the blob's name is refused before any write; a changed read-back
+    // follows one write, and the retry finds that blob in place and writes nothing.
+    const written = mode === 'readback' ? 1 : 0
+    expect(fixture.pool.publishes).toBe(written)
+    await expectFiles(files, new Map(mode === 'readback' ? [[SENTINEL, SENTINEL_TEXT], [candidate.path, candidate.text]] : [[SENTINEL, SENTINEL_TEXT]]))
     fixture.controls.mode = 'ok'
     await expectOwnV2(fixture, id, expected, await checkpoint($, id))
-    expect(fixture.pool.publishes).toBe(2)
+    expect(fixture.pool.publishes).toBe(1)
     await expectFiles(files, new Map([[SENTINEL, SENTINEL_TEXT], [candidate.path, candidate.text]]))
   })
 }
@@ -442,11 +527,12 @@ test('FIXTURE own-save 214: damaged candidate is never clobbered and a different
   for (const attempt of [1, 2]) {
     const failed = await checkpoint($, id)
     expect(failed.ok).toBe(false)
-    expect(failed.reason).toContain('existing blob differs; refused and kept')
-    expectUnsaved(fixture, 'existing blob differs; refused and kept')
+    expect(failed.reason).toContain('existing blob differs from the ledger; it was kept')
+    expectUnsaved(fixture, 'existing blob differs from the ledger; it was kept')
     expectNoOwn(fixture, id)
     await expectRows(fixture.memory.value, expected)
-    expect(fixture.pool.publishes).toBe(attempt)
+    // The damaged blob is refused before any write, on every attempt.
+    expect(fixture.pool.publishes, `attempt ${attempt}`).toBe(0)
     await expectFiles(files, originalFiles)
   }
   const changed = { ...expected, steps: [...expected.steps, localStep(id)] }
@@ -455,7 +541,7 @@ test('FIXTURE own-save 214: damaged candidate is never clobbered and a different
   expect(different.ref.checksum).not.toBe(candidate.ref.checksum)
   const actual = await expectOwnV2(fixture, id, changed, await checkpoint($, id))
   expect(actual).toEqual(different)
-  expect(fixture.pool.publishes).toBe(3)
+  expect(fixture.pool.publishes).toBe(1)
   await expectFiles(files, new Map([...originalFiles, [different.path, different.text]]))
 })
 
@@ -489,11 +575,12 @@ test('FIXTURE own-save 215: applied-then-threw body, head and saved writes resto
     const permitted = new Map(originalFiles)
     if (files.has(candidate.path)) permitted.set(candidate.path, candidate.text)
     await expectFiles(files, permitted)
-    expect(fixture.pool.publishes).toBe(n + 1)
+    // The first attempt writes the candidate blob; later attempts find it in place.
+    expect(fixture.pool.publishes).toBe(1)
   }
   await expectOwnV2(fixture, id, expected, await checkpoint($, id))
   expect(fixture.controls.applied).toBe(3)
-  expect(fixture.pool.publishes).toBe(4)
+  expect(fixture.pool.publishes).toBe(1)
   await expectFiles(files, new Map([...originalFiles, [candidate.path, candidate.text]]))
 })
 
@@ -554,7 +641,7 @@ test('FIXTURE own-save 235: lost previous blob is restored and verified before t
   await expectRows(logical.ledger, old)
 })
 
-for (const [family, mode, cause] of [[236, 'unavailable', 'blob helper unavailable'], [237, 'exit', 'blob helper exit 1']] as const) {
+for (const [family, mode, cause] of [[236, 'unavailable', 'blob write unavailable'], [237, 'readback', 'published blob does not match the ledger']] as const) {
   test(`FIXTURE own-save ${family}: lost previous blob with ${mode} publisher keeps recovery pending with zero store writes`, async ($, on) => {
     const fixture = await pendingBlobRecovery($, on, family)
     const { id, seeded, oldPath, newPointer } = fixture
@@ -577,7 +664,7 @@ for (const [family, mode, cause] of [[236, 'unavailable', 'blob helper unavailab
     expect(fixture.durability.value.reason).toContain(cause)
     expect(fixture.observed.length).toBe(publications + 1)
     // Re-enter recovery to prove the failed attempt retained its in-memory record.
-    // The exit fixture may have published bytes before its rejected acknowledgement.
+    // The read-back fixture published bytes before its rejection.
     fixture.files.delete(oldPath)
     fixture.controls.mode = 'unavailable'
     await $.classic.SessionStart({ source: 'resume', session_id: id })
@@ -586,7 +673,7 @@ for (const [family, mode, cause] of [[236, 'unavailable', 'blob helper unavailab
     expect(JSON.stringify([...fixture.store.held])).toBe(before)
     expect(restores).toEqual([])
     expect(fixture.durability.value.isUnsaved).toBe(true)
-    expect(fixture.durability.value.reason).toContain('blob helper unavailable')
+    expect(fixture.durability.value.reason).toContain('blob write unavailable')
   })
 }
 
@@ -664,12 +751,12 @@ for (const family of [207] as const) {
     const history = await inlineHistory(family)
     const { foreign } = history
     const files = new Map([[SENTINEL, SENTINEL_TEXT]])
-    const seeded = await seedPointer(id, expected, files)
-    const records = { ...history.records, ...seeded.records, saved: { [foreign]: history.entry, [id]: seeded.entry } }
+    // The own session has no saved blob yet, so its save needs a blob write that is refused.
+    const records = { ...history.records, saved: { [foreign]: history.entry } }
     const originalFiles = new Map(files)
     const fixture = setup(on, id, expected, records, files, { [foreign]: 'closed' })
     fixture.controls.mode = 'unavailable'
-    const cause = 'blob helper unavailable'
+    const cause = 'blob write unavailable'
     const now = Date.now()
     expect(now).toBeGreaterThan(7 * 24 * 60 * 60 * 1000)
     for (const key of [`s:${foreign}`, `h:${foreign}`, `r:${foreign}:kept`]) {
@@ -829,8 +916,9 @@ for (const [family, change] of [
     const raw = fixture.store.held.get(`s:${id}`) as Record<string, any>
     // This is the first post-checkpoint assertion: reuse must retain the prior physical reference.
     expect(raw.ledger_blob).toEqual(selectedRef)
-    expect(fixture.observed).toEqual([{ checksum: selectedRef.checksum, text: selectedText }])
-    expect(fixture.pool.publishes).toBe(1)
+    // Reuse selects the prior blob, which is already in place, so it writes no blob file.
+    expect(fixture.observed).toEqual(reuse ? [] : [{ checksum: selectedRef.checksum, text: selectedText }])
+    expect(fixture.pool.publishes).toBe(reuse ? 0 : 1)
     expect(raw.v).toBe(2)
     expect(Object.hasOwn(raw, 'ledger')).toBe(false)
     expect(raw.session_id).toBe(id)
