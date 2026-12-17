@@ -1,14 +1,14 @@
 // FIXTURE: TRACK-43 wiring. A save's hourly cleanup converts other CLOSED v:1 sessions to v:2 blob
 // pointers through the real compactBody. The kit's lock stream models writer-lock.py protocol 2 in
-// memory and its blob pool models blob-fs.py; neither proves host atomicity, file modes (0600) or LIVE use.
+// memory and its blob pool models the mod's temp write and rename; neither proves host atomicity, file
+// modes (0600) or LIVE use.
 import { expect, mock, test } from 'claude-code/testing'
 import { describeCheckpoint } from '../hooks/checkpoint'
-import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore, settleUntil, settleWork } from './kit'
+import { BLOB_TEMP, EMPTY, SESSION, atomStore, blobPool, blobTempChecksum, logs, pluginStore, settleUntil, settleWork } from './kit'
 import type { Engine, LockGrant, On } from './kit'
 
 const CONFIG = '/fixture/config'
 const BLOBS = `${CONFIG}/state/track/blobs`
-const BLOB_HELPER = /\/hooks\/blob-fs\.py$/
 const DURABLE = /^(?:set|delete|publish|write):/
 const DAY = 24 * 3600000
 const DRIVE_MS = 10000
@@ -180,25 +180,24 @@ test('TRACK-43 N2 a LIVE v:1 session and an ambiguous one stay v:1 and unpublish
   expect(orderViolations(f.locks.timeline)).toEqual([])
 })
 
-// The FOREIGN publication is rejected after the caller's own publication succeeded. The helper receipt,
-// or the read-back after a real publication, is what fails; only that candidate is kept.
-for (const phase of ['receipt', 'readback'] as const) {
-  test(`TRACK-43 N3 a foreign ${phase} failure keeps the foreign body, keeps the caller's save and withholds the completion`, async ($, on) => {
+// The FOREIGN publication is rejected after the caller's own publication succeeded. A different blob
+// already at its name, or the read-back after a real publication, is what fails; only that candidate
+// is kept.
+for (const phase of ['differs', 'readback'] as const) {
+  test(`TRACK-43 N3 a foreign ${phase === 'differs' ? 'different-blob' : 'read-back'} failure keeps the foreign body, keeps the caller's save and withholds the completion`, async ($, on) => {
     const closed = await sessionOf(FOREIGN, Date.now() - DAY, {}, Date.now() - DAY)
     const original = JSON.stringify(seed(FOREIGN, closed))
     const seen: string[] = []
-    on('process.run', { argv: BLOB_HELPER }, async (_, e, next) => {
-      const result = await next(e)
-      if (e.argv[4] !== closed.checksum) {
-        seen.push('caller-helper')
-        return result
-      }
-      seen.push('foreign-helper')
-      if (phase !== 'receipt' || result.deny !== undefined) return result
-      return { ...result, value: { ...result.value, stdout: JSON.stringify({ ok: true, checksum: '0'.repeat(64), bytes: 1 }) } }
+    on('fs.write', { path: BLOB_TEMP }, (_, e, next) => {
+      seen.push(blobTempChecksum(e.path) === closed.checksum ? 'foreign-write' : 'caller-write')
+      return next(e)
     })
     on('fs.read', { path: new RegExp(`/state/track/blobs/${closed.checksum}\\.json$`) }, async (_, e, next) => {
       const result = await next(e)
+      if (phase === 'differs' && result.deny !== undefined) {
+        seen.push('foreign-differs')
+        return { value: 'a different blob' }
+      }
       if (phase !== 'readback' || result.deny !== undefined) return result
       return { value: `${String(result.value).slice(0, -1)}!` }
     })
@@ -206,8 +205,8 @@ for (const phase of ['receipt', 'readback'] as const) {
     const result = await drive(f, checkpoint($))
     expect(protocolViolations(f.locks)).toEqual([])
     // The caller published first; the foreign candidate was then attempted.
-    expect(seen).toEqual(['caller-helper', 'foreign-helper'])
-    const why = phase === 'receipt' ? 'blob helper receipt does not match the ledger' : 'published blob does not match the ledger'
+    expect(seen).toEqual(phase === 'differs' ? ['caller-write', 'foreign-differs'] : ['caller-write', 'foreign-write'])
+    const why = phase === 'differs' ? 'existing blob differs from the ledger; it was kept' : 'published blob does not match the ledger'
     expect(f.lines.some(line => line.includes(`compaction keeps ${FOREIGN}: ${why}`))).toBe(true)
     expect({ body: f.store.held.get(`s:${FOREIGN}`), head: f.store.held.get(`h:${FOREIGN}`), saved: (f.store.held.get('saved') as Record<string, unknown>)[FOREIGN] })
       .toEqual({ body: closed.body, head: closed.head, saved: (JSON.parse(original).saved as Record<string, unknown>)[FOREIGN] })

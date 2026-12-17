@@ -2,7 +2,7 @@
 // sessions' v:1 inline bodies to v:2 pointers (ledger text in a verified blob), largest first,
 // deleting nothing. Eviction runs unchanged only when compaction cannot make room.
 import { expect, test } from 'claude-code/testing'
-import { EMPTY, atomStore, logs, pluginStore, trackCommand } from './kit'
+import { BLOB_TEMP, EMPTY, atomStore, blobTempChecksum, logs, pluginStore, trackCommand } from './kit'
 import type { Engine, On } from './kit'
 import { describeCheckpoint, checksumOf } from '../hooks/checkpoint'
 import { ensureCapacity } from '../hooks/retention'
@@ -71,8 +71,8 @@ const prefill = async (family: number) => {
   return { sessions, records, bodies, states, big, second, oldest }
 }
 
-type Fault = 'exit' | 'truncated' | 'receipt' | 'mismatch' | 'throw'
-const setup = (on: On, caller: string, records: Record<string, unknown>, files: Map<string, string>, options: { states?: Record<string, 'live' | 'closed'>; helper?: false; config?: false; fault?: (checksum: string) => Fault | undefined; refuseSet?: (key: string, value: unknown) => string | undefined } = {}) => {
+// `storage: false` refuses every blob temp write; `mismatch` alters a blob as its rename lands.
+const setup = (on: On, caller: string, records: Record<string, unknown>, files: Map<string, string>, options: { states?: Record<string, 'live' | 'closed'>; storage?: false; config?: false; mismatch?: (checksum: string) => boolean; refuseSet?: (key: string, value: unknown) => string | undefined } = {}) => {
   const l = atomStore<any>(on, 'ledger', { v: 1, nextQuestionId: 1, prompts: [], questions: [], steps: [] })
   atomStore(on, 'turn', { currentId: 't1', gatedTurnId: null, eventOrder: 0 })
   const store = pluginStore(on, records, undefined, { guardStates: options.states, refuseSet: options.refuseSet })
@@ -84,28 +84,23 @@ const setup = (on: On, caller: string, records: Record<string, unknown>, files: 
     const text = files.get(e.path)
     return text === undefined ? { deny: `ENOENT: no such file: ${e.path}` } : { value: text }
   })
-  on('fs.write', (_, e) => { files.set(e.path, String(e.text)); return { value: undefined } })
-  if (options.helper !== false) on('process.run', { argv: /blob-fs\.py$/ }, async (_, e) => {
-    expect(e.argv.length).toBe(5)
-    expect(e.argv[0]).toBe('python3')
-    expect(e.argv[1]).toMatch(/\/hooks\/blob-fs\.py$/)
-    expect(e.argv.slice(2, 4)).toEqual(['publish', BLOBS])
-    const text = String(e.init?.stdin ?? '')
-    const checksum = e.argv[4]!
-    expect(await sha256(text)).toBe(checksum)
-    published.push(checksum)
-    const fault = options.fault?.(checksum)
-    if (fault === 'throw') throw new Error('helper unavailable')
-    const path = `${BLOBS}/${checksum}.json`
-    const existing = files.get(path)
-    const answer = (exitCode: number, stdout: string, truncated = false) =>
-      ({ value: { exitCode, stdout, stderr: exitCode === 0 ? '' : 'refused', isStdoutTruncated: truncated, isStderrTruncated: false } })
-    // The real helper's no-clobber rule: a differing existing blob is refused and kept.
-    if (fault === 'exit' || (existing !== undefined && existing !== text)) return answer(1, '')
-    files.set(path, fault === 'mismatch' ? `${text.slice(0, -1)} ` : text)
-    const receipt = fault === 'receipt' ? { ok: true, checksum: '0'.repeat(64), bytes: 1 } : { ok: true, checksum, bytes: utf8(text) }
-    return answer(0, `${JSON.stringify(receipt)}\n`, fault === 'truncated')
+  on('fs.write', { path: BLOB_TEMP }, async (_, e, next) => {
+    if (options.storage === false) return { deny: 'fixture blob storage refused' }
+    expect(await sha256(e.text)).toBe(blobTempChecksum(e.path))
+    return next(e)
   })
+  on('fs.write', (_, e) => { files.set(e.path, String(e.text)); return { value: undefined } })
+  on('fs.rename', { from: BLOB_TEMP }, (_, e) => {
+    const text = files.get(e.from)
+    if (text === undefined) return { deny: `ENOENT: no such file: ${e.from}` }
+    const checksum = blobTempChecksum(e.from)
+    expect(e.to).toBe(`${BLOBS}/${checksum}.json`)
+    published.push(checksum)
+    files.delete(e.from)
+    files.set(e.to, options.mismatch?.(checksum) === true ? `${text.slice(0, -1)} ` : text)
+    return { value: undefined }
+  })
+  on('fs.remove', { path: BLOB_TEMP }, (_, e) => files.delete(e.path) ? { value: undefined } : { deny: `ENOENT: no such file: ${e.path}` })
   return { l, store, lines, published }
 }
 
@@ -278,13 +273,14 @@ test('TRACK-35 U2b a live session is never compacted', async ($, on) => {
   expect(lines.filter(line => line.includes('was evicted'))).toEqual([])
 })
 
-for (const fault of ['exit', 'truncated', 'receipt', 'mismatch'] as const) test(`TRACK-35 U2b a helper ${fault} keeps that v:1 body and compacts the next candidate`, async ($, on) => {
-  const family = 10 + ['exit', 'truncated', 'receipt', 'mismatch'].indexOf(fault)
+for (const fault of ['differs', 'mismatch'] as const) test(`TRACK-35 U2b a blob that ${fault === 'differs' ? 'already differs at its name' : 'reads back changed'} keeps that v:1 body and compacts the next candidate`, async ($, on) => {
+  const family = 10 + ['differs', 'mismatch'].indexOf(fault)
   const caller = callerOf(family)
   const { sessions, records, bodies, states, big, second } = await prefill(family)
-  const files = new Map<string, string>()
   const bad = (await pointerOf(bodies[big]!)).blob.checksum
-  const { store, lines } = setup(on, caller, records, files, { states, fault: checksum => checksum === bad ? fault : undefined })
+  const files = new Map<string, string>()
+  if (fault === 'differs') files.set(`${BLOBS}/${bad}.json`, 'a different blob')
+  const { store, lines } = setup(on, caller, records, files, { states, mismatch: checksum => fault === 'mismatch' && checksum === bad })
   const result = await checkpoint($, caller)
   expect(result.reason).toBeUndefined()
   expect(result.ok).toBe(true)
@@ -294,15 +290,15 @@ for (const fault of ['exit', 'truncated', 'receipt', 'mismatch'] as const) test(
   for (const session of sessions) expect(store.held.has(`s:${session}`)).toBe(true)
 })
 
-for (const missing of ['helper'] as const) test(`TRACK-35 U2b unavailable own blob storage (${missing}) refuses a non-fitting inline save without compaction or eviction`, async ($, on) => {
+test('TRACK-35 U2b unavailable own blob storage refuses a non-fitting inline save without compaction or eviction', async ($, on) => {
   const family = 20
   const caller = callerOf(family)
   const { sessions, records, bodies, states } = await prefill(family)
   const files = new Map<string, string>()
-  const { store, lines, published } = setup(on, caller, records, files, { states, helper: false })
+  const { store, lines, published } = setup(on, caller, records, files, { states, storage: false })
   const result = await checkpoint($, caller)
   expect(result.ok).toBe(false)
-  expect(String(result.reason)).toContain('blob helper unavailable')
+  expect(String(result.reason)).toContain('blob write unavailable')
   expect(String(result.reason)).toContain('capacity:')
   expect(store.held.has(`s:${caller}`)).toBe(false)
   expect(store.held.has(`h:${caller}`)).toBe(false)

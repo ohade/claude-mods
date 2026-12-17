@@ -3,12 +3,11 @@
 // and fsync. No LIVE SDK cancellation, unload or power-loss proof.
 import { expect, mock, test } from 'claude-code/testing'
 import { checksumOf, describeCheckpoint } from '../hooks/checkpoint'
-import { EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, logs, pluginStore, seenOf, settleUntil, settleWork, trackCommand, writerLocks } from './kit'
+import { BLOB_TEMP, EMPTY, SESSION, TX_REQUEST, atomStore, blobPool, blobTempChecksum, logs, pluginStore, seenOf, settleUntil, settleWork, trackCommand, writerLocks } from './kit'
 import type { Engine, GrantFault, LockAck, LockGrant, On, WriterLockOptions } from './kit'
 
 const CONFIG = '/fixture/config'
 const HELPER = /\/hooks\/writer-lock\.py$/
-const BLOB_HELPER = /\/hooks\/blob-fs\.py$/
 // Durable work: store mutations, blob publications and bundle file writes.
 const DURABLE = /^(?:set|delete|publish|write):/
 const ON = 'track: the Haiku question classifier is on. Each typed prompt costs one small Haiku call; /track classifier off stops it.'
@@ -51,9 +50,9 @@ const fixture = (on: On, options: Options = {}) => {
   const hold = { used: false, waiting: false, release }
   let store!: ReturnType<typeof pluginStore>
   // Observers precede the kit's providers and pass each call down unchanged.
-  on('process.run', { argv: BLOB_HELPER }, (_, e, next) => {
+  on('fs.write', { path: BLOB_TEMP }, (_, e, next) => {
     store.locks.timeline.push('publish:blob')
-    if (options.failPublish?.() === true) throw new Error('fixture blob helper aborted')
+    if (options.failPublish?.() === true) return { deny: 'fixture blob write aborted' }
     return next(e)
   })
   if (options.holdSet !== undefined) on('store.set', { key: options.holdSet }, async (_, e, next) => {
@@ -623,35 +622,38 @@ test('TRACK-39 P1b a caught foreign cleanup failure keeps the save but never com
   expect(orderViolations(f.locks.timeline)).toEqual([])
 })
 
-// The largest candidate's publication is rejected by its helper receipt, or by its read-back after a
-// real publication. Compaction keeps that body and the caller's own save still succeeds.
-for (const phase of ['receipt', 'readback'] as const) {
-  test(`TRACK-39 P1b a rejected foreign compaction ${phase} keeps that body and never completes the save that continues`, async ($, on) => {
+// The largest candidate's publication is rejected by a different blob already at its name, or by
+// its read-back after a real publication. Compaction keeps that body and the caller's own save
+// still succeeds.
+for (const phase of ['differs', 'readback'] as const) {
+  test(`TRACK-39 P1b a rejected foreign compaction ${phase === 'differs' ? 'over a different blob' : 'read-back'} keeps that body and never completes the save that continues`, async ($, on) => {
     const { records, big, guardStates } = await overBudget()
     const original = JSON.stringify(records[`s:${big}`])
     const checksum = await sha256(JSON.stringify((records[`s:${big}`] as { ledger: unknown }).ledger))
     const seen: string[] = []
     let cleared = false
-    on('process.run', { argv: BLOB_HELPER }, async (_, e, next) => {
+    on('fs.rename', { from: BLOB_TEMP }, async (_, e, next) => {
       const result = await next(e)
-      if (e.argv[4] !== checksum) return result
-      seen.push(`helper:${result.deny === undefined && result.value.exitCode === 0 ? 'published' : 'failed'}`)
-      if (phase !== 'receipt' || cleared || result.deny !== undefined) return result
-      seen.push('receipt-rejected')
-      return { ...result, value: { ...result.value, stdout: JSON.stringify({ ok: true, checksum: '0'.repeat(64), bytes: 1 }) } }
+      if (blobTempChecksum(e.from) === checksum) seen.push(result.deny === undefined ? 'published' : 'failed')
+      return result
     })
     on('fs.read', { path: new RegExp(`/state/track/blobs/${checksum}\\.json$`) }, async (_, e, next) => {
       const result = await next(e)
       seen.push('read')
-      if (phase !== 'readback' || cleared || result.deny !== undefined) return result
+      if (cleared) return result
+      if (phase === 'differs' && result.deny !== undefined) {
+        seen.push('differs')
+        return { value: 'a different blob' }
+      }
+      if (phase !== 'readback' || result.deny !== undefined) return result
       seen.push('readback-rejected')
       return { value: `${String(result.value).slice(0, -1)}!` }
     })
     const f = fixture(on, { records, guardStates })
     const result = await drive(f, checkpoint($))
     expect(protocolViolations(f.locks)).toEqual([])
-    expect(seen).toEqual(phase === 'receipt' ? ['helper:published', 'receipt-rejected'] : ['helper:published', 'read', 'readback-rejected'])
-    const why = phase === 'receipt' ? 'blob helper receipt does not match the ledger' : 'published blob does not match the ledger'
+    expect(seen).toEqual(phase === 'differs' ? ['read', 'differs'] : ['read', 'published', 'read', 'readback-rejected'])
+    const why = phase === 'differs' ? 'existing blob differs from the ledger; it was kept' : 'published blob does not match the ledger'
     expect(f.lines.some(line => line.includes(`compaction keeps ${big}: ${why}`))).toBe(true)
     expect(JSON.stringify(f.store.held.get(`s:${big}`))).toBe(original)
     expect(result.ok).toBe(true)
@@ -845,7 +847,8 @@ test('TRACK-39 P1b the request path keeps the exact config string passed to the 
   let spawned = false
   on('env.get', { name: /^CLAUDE_CONFIG_DIR$/ }, (_, e, next) => spawned ? next(e) : { value: config })
   const toPool = (text: string) => text.replace(`${config}/state/track/blobs`, `${CONFIG}/state/track/blobs`)
-  on('process.run', { argv: BLOB_HELPER }, (_, e, next) => next({ ...e, argv: e.argv.map(toPool) }))
+  on('fs.write', { path: /^\/fixture\/lock-config\/state\/track\/blobs\// }, (_, e, next) => next({ ...e, path: toPool(e.path) }))
+  on('fs.rename', { from: /^\/fixture\/lock-config\/state\/track\/blobs\// }, (_, e, next) => next({ ...e, from: toPool(e.from), to: toPool(e.to) }))
   on('fs.read', { path: /^\/fixture\/lock-config\/state\/track\/blobs\// }, (_, e, next) => next({ ...e, path: toPool(e.path) }))
   const f = fixture(on, { beforeLockSpawn: request => { if (request.argv[2] === 'write') spawned = true } })
   // A request at any other path gets no acknowledgement; its deadline or the deadman ends the save.

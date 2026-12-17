@@ -5,7 +5,7 @@
 // and stores large bodies as blob pointers so the result fits the store budget. A repeated export
 // to the same path never overwrites the parts the previous manifest names. Written red-first.
 import { expect, test } from 'claude-code/testing'
-import { EMPTY, SESSION, atomStore, blobPool, pluginStore, trackCommand } from './kit'
+import { BLOB_TEMP, EMPTY, SESSION, atomStore, blobPool, pluginStore, trackCommand } from './kit'
 import type { Engine, On } from './kit'
 
 const LIMIT = 4 * 1024 * 1024
@@ -22,10 +22,12 @@ const prepare = (on: On, records: Record<string, unknown>) => {
   const guardStates = Object.fromEntries(ids.map(id => [id, 'closed' as const]))
   const store = pluginStore(on, records, 64 * LIMIT, { guardStates })
   const files = new Map<string, string>()
-  // A write numbered `failAt` (counted from the last reset) fails, as a full disk would.
+  // A bundle write numbered `failAt` (counted from the last reset) fails, as a full disk would.
+  // Blob temp writes belong to the pool beneath and are not counted.
   const faults = { failAt: 0, writes: 0 }
   on('session.id', () => ({ value: SESSION }))
-  on('fs.write', (_, e) => {
+  on('fs.write', (_, e, next) => {
+    if (BLOB_TEMP.test(e.path)) return next(e)
     faults.writes++
     if (faults.failAt !== 0 && faults.writes === faults.failAt) throw new Error('disk full')
     const text = String(e.text)

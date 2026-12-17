@@ -1,7 +1,7 @@
 // FIXTURE: strict foreign CLOSED compaction boundaries, frozen before product S.
 // Native SDK routing uses the original providers; this is not host atomicity or LIVE proof.
 import { expect, test } from 'claude-code/testing'
-import { EMPTY, atomStore, blobPool, logs, pluginStore } from './kit'
+import { BLOB_TEMP, EMPTY, atomStore, blobPool, blobTempChecksum, logs, pluginStore } from './kit'
 import type { Engine, On } from './kit'
 import { describeCheckpoint } from '../hooks/checkpoint'
 import type { Ledger } from '../types'
@@ -112,8 +112,8 @@ const setup = (on: On, caller: string, foreign: string, foreignChecksum: string,
   const foreignPublications: Array<{ checksum: string; text: unknown }> = []
   const deniedDeletes: string[] = []
   // Distinct matchers nest this observer before the real pool and the guard before its provider.
-  on('process.run', { argv: /blob-fs\.py$/ }, (_, e, next) => {
-    if (e.argv[4] === foreignChecksum) foreignPublications.push({ checksum: e.argv[4], text: e.init?.stdin })
+  on('fs.write', { path: BLOB_TEMP }, (_, e, next) => {
+    if (blobTempChecksum(e.path) === foreignChecksum) foreignPublications.push({ checksum: foreignChecksum, text: e.text })
     return next(e)
   })
   on('store.delete', { key: new RegExp(`^[sh]:${foreign}$`) }, (_, e) => {
