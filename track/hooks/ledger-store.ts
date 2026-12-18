@@ -269,10 +269,10 @@ export type Publication = { unavailable: string } | { rejected: string } | undef
 // place, so a reader never meets a part-written blob. `unavailable` means the
 // blob directory cannot be read or written, so no later candidate can work;
 // `rejected` keeps only this candidate.
-// Ohad's choice, 2026-12-17: no helper process. An organization-managed security
-// mod refuses a plugin's process.run whose stdin names a settings file, and a
-// ledger may name one. The cost he accepted: no fsync, and the rename replaces a
-// file that appears at the name between the read below and the rename.
+// Ohad's choice, 2026-12-17: no helper process. A host policy can refuse a
+// plugin command whose input names a settings file, and a ledger may name one.
+// The cost he accepted: no fsync, and the rename replaces a file that appears at
+// the name between the read below and the rename.
 export async function publishLedgerBlob($: EngineInterface, context: WriteContext, text: string, ref: { checksum: string; bytes: number }): Promise<Publication> {
   assertWriteOpen(context)
   let config: string | undefined

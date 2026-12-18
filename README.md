@@ -355,10 +355,10 @@ history before its seven-day expiry, including previously imported history.
 Track writes each blob itself with Claude Code's file calls: the text goes to a private temp name
 in the blob directory, and one rename moves it to `<checksum>.json`. A blob already in place with
 the same text is reused without a write. Ohad chose this on 2026-12-17 over the old `blob-fs.py`
-helper process, because an organization-managed security mod refuses a plugin command whose input
-names a Claude Code settings file, and a ledger can name one. The rename gives readers no
-part-written blob, but nothing is fsynced, and a file that appears at the same name between
-Track's check and its rename is replaced. `blob-fs.py` remains for the history helpers.
+helper process, because a host policy can refuse a plugin command whose input names a settings
+file, and a ledger can name one. The rename gives readers no part-written blob, but nothing is
+fsynced, and a file that appears at the same name between Track's check and its rename is
+replaced. `blob-fs.py` remains for the history helpers.
 
 If the blob directory cannot be read or written, an own-session save may fall back to an
 inline v1 body only when the complete replacement fits the same 3 MiB budget. After a successful
