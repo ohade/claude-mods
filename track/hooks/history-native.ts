@@ -28,7 +28,9 @@ export const isHistoryObject = (value: unknown): value is HistoryObject =>
   isPlainObject(value) && typeof value.checksum === 'string' && DIGEST.test(value.checksum)
   && typeof value.bytes === 'number' && Number.isSafeInteger(value.bytes) && value.bytes >= 0 && value.bytes <= HISTORY_LEDGER_LIMIT
 
-export function parseNativeGrant(line: string, op: string, requestId: unknown): ({ nonce: string } & Record<string, unknown>) | undefined {
+type NativeGrant = { nonce: string } & Record<string, unknown>
+
+export function parseNativeGrant(line: string, op: string, requestId: unknown): NativeGrant | undefined {
   const grant: unknown = JSON.parse(line)
   if (!isPlainObject(grant) || grant.phase !== 'native') return undefined
   if (grant.protocol !== 3 || grant.op !== op || grant.request_id !== requestId
@@ -103,13 +105,21 @@ async function readBody(files: HistoryNativeFiles, path: string, reference: Hist
   return text
 }
 
+type NativeHistoryBodyCall = {
+  files: HistoryNativeFiles
+  config: string
+  store: unknown
+  grant: NativeGrant
+  signal: AbortSignal
+  save?: HistorySave
+}
+
 // Ohad's choice, 2026-12-20: Track reads and writes ledger bodies itself so no
 // helper receives their text. The cost he accepted: the store lock and metadata
 // checks cannot tie Track's file calls to an already open directory. A folder
 // swapped during a call can redirect it. The write is not fsynced, and rename
 // replaces a file that appears at the final name after the existence check.
-export async function nativeHistoryBody(files: HistoryNativeFiles, config: string, store: unknown,
-  grant: { nonce: string } & Record<string, unknown>, signal: AbortSignal, save?: HistorySave): Promise<string | null> {
+export async function nativeHistoryBody({ files, config, store, grant, signal, save }: NativeHistoryBodyCall): Promise<string | null> {
   if (typeof store !== 'string' || !STORE.test(store)
       || (grant.current !== null && !isHistoryObject(grant.current))
       || typeof grant.read_bytes !== 'number' || !Number.isSafeInteger(grant.read_bytes) || grant.read_bytes < 0) {

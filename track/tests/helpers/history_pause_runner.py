@@ -8,13 +8,15 @@ import argparse
 import errno
 import importlib.util
 import os
+import signal
 import stat
 import sys
+from unittest.mock import patch
 
 
 PAUSE_TARGETS = ("before-acquire", "after-acquire", "before-native", "before-rename")
 FAIL_TARGETS = (
-    "before-publish", "before-rename", "after-rename-fsync", "suppress-emit",
+    "before-publish", "before-rename", "after-rename-fsync", "suppress-emit", "sigterm-cleanup",
 )
 
 
@@ -113,12 +115,28 @@ def patch_commit(arguments):
         os.fsync = fsync
 
 
+def run_with_interrupted_cleanup(module, op):
+    # Loading the helper as a module skips its command-line signal setup.
+    signal.signal(signal.SIGTERM, module.stop_on_sigterm)
+    original_unlink = os.unlink
+
+    def unlink(path, *, dir_fd=None):
+        if os.fsdecode(path).endswith(".grant"):
+            os.kill(os.getpid(), signal.SIGTERM)
+        original_unlink(path, dir_fd=dir_fd)
+
+    with patch.object(os, "unlink", unlink):
+        return module.main([op])
+
+
 def main():
     arguments = parse_arguments()
     module = load_history(arguments.history_path)
     patch_acquisition(module, arguments)
     patch_publication(module, arguments)
     patch_commit(arguments)
+    if arguments.fail_at == "sigterm-cleanup":
+        return run_with_interrupted_cleanup(module, arguments.op)
     if arguments.fail_at == "suppress-emit":
         emit = module.emit
         module.emit = lambda response: emit(response) if response.get("phase") == "native" else None

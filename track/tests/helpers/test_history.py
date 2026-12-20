@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -459,7 +460,35 @@ class HistoryFixture(unittest.TestCase):
             os.close(ready_fd)
 
 
-class IdentityTests(HistoryFixture):
+class GrantCleanupTests(HistoryFixture):
+    def test_only_exclusive_holder_sweeps_stale_grants(self):
+        store, _, _ = self.seed("stale grant")
+        child = self.spawn([sys.executable, str(HISTORY), "bind"], data=compact(self.bind_request()))
+        grant = child.receipt("interrupted bind")
+        self.assertEqual(grant["phase"], "native")
+        child.stop(kill=True)
+        locks = self.config / "state" / "track" / "locks"
+        stale = locks / (".history-" + grant["nonce"] + ".grant")
+        receipt = stale.with_suffix(".complete")
+        receipt.touch(mode=0o600)
+        unrelated = locks / ".history-other.grant"
+        unrelated.touch(mode=0o600)
+
+        self.read(store, "shared reader")
+        self.assertTrue(stale.is_file() and receipt.is_file(), "shared readers must leave grants alone")
+        self.assertEqual(self.bind("exclusive bind"), store)
+        self.assertFalse(stale.exists(), "exclusive holder removes stale grant")
+        self.assertFalse(receipt.exists(), "exclusive holder removes stale receipt")
+        self.assertTrue(unrelated.is_file(), "only native nonce names are swept")
+
+    def test_sigterm_during_cleanup_removes_grant_and_receipt(self):
+        self.engine_file()
+        completed, _ = self.invoke(self.bind_request(), "SIGTERM during cleanup",
+                                   runner_options=("--fail-at", "sigterm-cleanup"), allow_empty=True)
+        self.assertEqual(completed.returncode, 128 + signal.SIGTERM, completed.stderr)
+        locks = self.config / "state" / "track" / "locks"
+        self.assertEqual(list(locks.glob(".history-*")), [], "SIGTERM interrupted grant cleanup")
+
     def test_sigterm_removes_open_native_grant(self):
         self.engine_file()
         child = self.spawn([sys.executable, str(HISTORY), "bind"], data=compact(self.bind_request()))
@@ -471,6 +500,8 @@ class IdentityTests(HistoryFixture):
         child.stop()
         self.assertFalse(path.exists(), "SIGTERM removes the native grant")
 
+
+class IdentityTests(HistoryFixture):
     """Pin engine-store identity without relying on a plugin's root path."""
 
     def test_h_key_cowork(self):
@@ -585,6 +616,24 @@ class IdentityTests(HistoryFixture):
 
 class PersistenceTests(HistoryFixture):
     """Pin persisted roots, compare-and-swap and semantic revision rules."""
+
+    def test_save_refuses_damaged_existing_object(self):
+        row = "damaged existing object"
+        store, _, receipt = self.seed(row)
+        before = self.root_snapshot(store)
+        request = self.save_request(store, expect=self.expected_root(receipt), ledger_text='{"note":"next"}')
+        reference = metadata_request(request)["object"]
+        path = self.root_path(store).parent.parent / "objects" / (reference["checksum"] + ".json")
+        damaged = b'{"note":"lost"}'
+        self.assertEqual(len(damaged), reference["bytes"])
+        self.assertNotEqual(checksum(damaged), reference["checksum"])
+        path.write_bytes(damaged)
+        path.chmod(0o600)
+
+        completed, response = self.invoke(request, row)
+        self.assert_refusal(completed, response, row, "native history operation refused")
+        self.assertEqual(self.root_snapshot(store), before, "a refused object cannot advance the root")
+        self.assertEqual(path.read_bytes(), damaged, "a refused save leaves the existing object alone")
 
     def test_h_p2(self):
         store, request, receipt = self.seed("H-P2")
@@ -1004,6 +1053,15 @@ class SizeTests(HistoryFixture):
         completed, response = self.invoke(request, "H-size d")
         self.assert_refusal(completed, response, "H-size d", "ledger too large")
         self.assertEqual(self.root_snapshot(store), before, "H-size d: root unchanged")
+
+    def test_h_size_e_nonobject_ledger(self):
+        store, _, receipt = self.seed("H-size e")
+        request = self.save_request(store, expect=self.expected_root(receipt), ledger_text="[]")
+        before = self.root_snapshot(store)
+        completed, response = self.invoke(request, "H-size e")
+        self.assert_refusal(completed, response, "H-size e", "native history operation refused")
+        self.assertEqual(self.root_snapshot(store), before, "H-size e: root unchanged")
+
 
 class CompatibilityTests(HistoryFixture):
     """Keep legacy writers outside v3 and refuse untrusted root shapes."""

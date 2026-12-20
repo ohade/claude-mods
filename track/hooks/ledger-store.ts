@@ -809,7 +809,7 @@ async function runNativeHistory($: EngineInterface, { config, argv, input, env, 
       try {
         if (op === 'bind') answer = { ok: true, matches: await nativeBind(files, config, grant.candidates, request.nonce) }
         else {
-          body = await nativeHistoryBody(files, config, request.store, grant, cancellation.signal, save)
+          body = await nativeHistoryBody({ files, config, store: request.store, grant, signal: cancellation.signal, save })
           answer = { ok: true }
         }
       } catch (error) {

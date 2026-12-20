@@ -5,7 +5,7 @@ Track reads and writes ledger bytes. This helper holds store.lock across those
 calls and checks and commits only metadata in the verified config namespace.
 This module does no work at import time beyond loading its adjacent libraries.
 """
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 import argparse
 import fcntl
 import hashlib
@@ -40,6 +40,7 @@ MAX_RESPONSE = 4 * 1024 * 1024 - MAX_ROOT
 MAX_STORE = 4 * 1024 * 1024 + MAX_ROOT
 MAX_INTEGER = 9007199254740991
 HEX = re.compile(r"[0-9a-f]{64}")
+NATIVE_TEMP = re.compile(rf"\.history-{HEX.pattern}\.(grant|complete)")
 PLUGIN = re.compile(r"[a-z0-9-]{1,64}")
 TOKEN = re.compile(r"[A-Za-z0-9-]{1,64}")
 RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", re.I)
@@ -431,6 +432,25 @@ def object_stamp(directories, reference, *, missing_ok=False):
     return file_stamp(info)
 
 
+@contextmanager
+def block_sigterm():
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+
+def sweep_stale_grants(directory):
+    # Under the exclusive store lock no live reader or writer can own a grant.
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if NATIVE_TEMP.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                # A late completion can discard its own receipt concurrently.
+                with suppress(FileNotFoundError):
+                    os.unlink(entry.name, dir_fd=directory)
+
+
 def transfer_native(request, locks, parent, disconnected, **work):
     """Keep the flock while Track does I/O. Only a nonce-bound metadata reply can finish."""
     nonce = secrets.token_hex(32)
@@ -444,12 +464,9 @@ def transfer_native(request, locks, parent, disconnected, **work):
     owns_grant = False
     try:
         # Don't unwind between creating the grant and claiming its cleanup.
-        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-        try:
+        with block_sigterm():
             with transactions.open_leaf(directory, grant, writable=True, create=True, exclusive=True):
                 owns_grant = True
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         deadline = time.monotonic() + 8
         emit({**identity, "phase": "native", "nonce": nonce, **work})
         while transactions.owner_connected(parent, disconnected):
@@ -473,11 +490,10 @@ def transfer_native(request, locks, parent, disconnected, **work):
         raise HistoryError("lock owner is no longer connected")
     finally:
         if owns_grant:
-            for temporary in (grant, name):
-                try:
-                    os.unlink(temporary, dir_fd=directory)
-                except FileNotFoundError:
-                    pass
+            with block_sigterm():
+                for temporary in (grant, name):
+                    with suppress(FileNotFoundError):
+                        os.unlink(temporary, dir_fd=directory)
 
 
 def complete_native(config, request):
@@ -954,11 +970,15 @@ def run_locked(request, mutation):
                 transactions.require_lease(locks["locks"], name, lease, request["module_token"])
             store = handles.enter_context(transactions.open_leaf(
                 locks["locks"], "store.lock", writable=True, create=True))
-            acquire = acquire_shared if operation == "read" else transactions.acquire_lock
+            shared = operation == "read"
+            acquire = acquire_shared if shared else transactions.acquire_lock
             acquire(store, "store writer is busy", parent, disconnected)
             transactions.revalidate_leaf(locks["locks"], "store.lock", store)
             if lease is not None:
                 transactions.require_lease(locks["locks"], name, lease, request["module_token"])
+            if not shared:
+                sweep_stale_grants(locks["locks"])
+
             def transfer(**work):
                 return transfer_native(request, locks, parent, disconnected, **work)
 

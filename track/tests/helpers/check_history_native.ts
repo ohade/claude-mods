@@ -31,11 +31,14 @@ const { runHistory }: {
   runHistory(engine: unknown, op: HistoryOp, request: Record<string, unknown>, save?: HistorySave): Promise<HistoryRun>
 } = await import(join(root, 'hooks/ledger-store.ts'))
 const { historyObject } = await import('../../hooks/history-native')
-const config = realpathSync(mkdtempSync(join(tmpdir(), 'track-history-native-')))
-const inherited = { ...process.env, CLAUDE_CONFIG_DIR: config, TRACK_LOCK_DIR: undefined, TRACK_LOCK_PROTOCOL: undefined }
-const children: Array<{ stop: () => Promise<void> }> = []
 
-function launch({ argv, input, env }: ProcessSpawnRequest) {
+type Child = { stop: () => Promise<void> }
+const modes = ['non-object', 'before-write', 'roundtrip', 'during-write'] as const
+type Mode = typeof modes[number]
+const requested = process.argv[2] ?? 'all'
+
+function launch(config: string, children: Child[], { argv, input, env }: ProcessSpawnRequest) {
+  const inherited = { ...process.env, CLAUDE_CONFIG_DIR: config, TRACK_LOCK_DIR: undefined, TRACK_LOCK_PROTOCOL: undefined }
   const child = spawn(argv[0]!, argv.slice(1), { env: { ...inherited, ...env }, cwd: config, stdio: ['pipe', 'pipe', 'pipe'] })
   type Item = IteratorResult<ProcessSpawnChunk, ProcessSpawnResult>
   const output: Item[] = []
@@ -77,55 +80,6 @@ function launch({ argv, input, env }: ProcessSpawnRequest) {
   return stream
 }
 
-const operations: string[] = []
-let pauseRead: (() => Promise<void>) | undefined
-let pauseWrite: (() => Promise<void>) | undefined
-let expire: (() => void) | undefined
-const engine = {
-  plugin: { root },
-  env: { get: async (name: string) => name === 'CLAUDE_CONFIG_DIR' ? config : undefined },
-  clock: { after: (ms: number, callback: () => void) => {
-    expire = callback
-    const timer = setTimeout(callback, ms)
-    return { cancel: () => clearTimeout(timer) }
-  } },
-  fs: {
-    stat: async () => { throw new Error('fixture config has no state alias') },
-    read: async (path: string, { length, offset }: { length: number; offset: number }) => {
-      if (pauseRead !== undefined && path.includes('/objects/')) await pauseRead()
-      const fd = openSync(path, 'r')
-      try {
-        const bytes = Buffer.alloc(length)
-        const nread = readSync(fd, bytes, 0, length, offset)
-        return { base64: bytes.subarray(0, nread).toString('base64') }
-      } finally { closeSync(fd) }
-    },
-    write: async (path: string, text: string) => {
-      operations.push('write')
-      if (pauseWrite !== undefined) await pauseWrite()
-      writeFileSync(path, text, { mode: 0o600 })
-    },
-    rename: async (from: string, to: string) => { operations.push('rename'); renameSync(from, to) },
-    remove: async (path: string) => unlinkSync(path),
-  },
-  process: {
-    spawn: launch,
-    run: async (argv: string[], init: { stdin: string; env: Record<string, string>; timeoutMs: number }) => {
-      const stream = launch({ argv, input: init.stdin, env: init.env })
-      const timer = setTimeout(() => void stream.return({ code: null, signal: 'SIGTERM' }).catch(() => undefined), init.timeoutMs)
-      let stdout = '', stderr = ''
-      try {
-        for (;;) {
-          const next = await stream.next()
-          if (next.done) return { exitCode: next.value.code, stdout, stderr }
-          if (next.value.stream === 'stdout') stdout += next.value.text
-          else stderr += next.value.text
-        }
-      } finally { clearTimeout(timer) }
-    },
-  },
-}
-
 function pause() {
   let ready!: () => void
   let resume!: () => void
@@ -134,9 +88,59 @@ function pause() {
   return { reached, resume, wait: () => { ready(); return released } }
 }
 
-const mode = process.argv[2] ?? 'all'
-try {
-  assert(['all', 'roundtrip', 'non-object', 'before-write', 'during-write'].includes(mode), 'unknown check mode')
+function createEngine(config: string, children: Child[]) {
+  const spawnProcess = (request: ProcessSpawnRequest) => launch(config, children, request)
+  const io: { pauseRead?: () => Promise<void>; pauseWrite?: () => Promise<void>; expire?: () => void } = {}
+  const operations: string[] = []
+  const engine = {
+    plugin: { root },
+    env: { get: async (name: string) => name === 'CLAUDE_CONFIG_DIR' ? config : undefined },
+    clock: { after: (ms: number, callback: () => void) => {
+      io.expire = callback
+      const timer = setTimeout(callback, ms)
+      return { cancel: () => clearTimeout(timer) }
+    } },
+    fs: {
+      stat: async () => { throw new Error('fixture config has no state alias') },
+      read: async (path: string, { length, offset }: { length: number; offset: number }) => {
+        if (io.pauseRead !== undefined && path.includes('/objects/')) await io.pauseRead()
+        const fd = openSync(path, 'r')
+        try {
+          const bytes = Buffer.alloc(length)
+          const nread = readSync(fd, bytes, 0, length, offset)
+          return { base64: bytes.subarray(0, nread).toString('base64') }
+        } finally { closeSync(fd) }
+      },
+      write: async (path: string, text: string) => {
+        operations.push('write')
+        if (io.pauseWrite !== undefined) await io.pauseWrite()
+        writeFileSync(path, text, { mode: 0o600 })
+      },
+      rename: async (from: string, to: string) => { operations.push('rename'); renameSync(from, to) },
+      remove: async (path: string) => unlinkSync(path),
+    },
+    process: {
+      spawn: spawnProcess,
+      run: async (argv: string[], init: { stdin: string; env: Record<string, string>; timeoutMs: number }) => {
+        const stream = spawnProcess({ argv, input: init.stdin, env: init.env })
+        const timer = setTimeout(() => void stream.return({ code: null, signal: 'SIGTERM' }).catch(() => undefined), init.timeoutMs)
+        let stdout = '', stderr = ''
+        try {
+          for (;;) {
+            const next = await stream.next()
+            if (next.done) return { exitCode: next.value.code, stdout, stderr }
+            if (next.value.stream === 'stdout') stdout += next.value.text
+            else stderr += next.value.text
+          }
+        } finally { clearTimeout(timer) }
+      },
+    },
+  }
+  return { engine, operations, io }
+}
+
+async function checkMode(mode: Mode, config: string, children: Child[]) {
+  const { engine, operations, io } = createEngine(config, children)
   const nonce = 'a'.repeat(64)
   const directory = join(config, 'plugins', 'store')
   mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -155,7 +159,7 @@ try {
   assert.equal(absent.kind, 'ok', 'real absent read receipt')
   assert.equal(absent.response.state, 'absent')
 
-  const lease = launch({
+  const lease = engine.process.spawn({
     argv: ['python3', join(root, 'hooks/writer-lock.py'), 'lease', session, token],
     env: { TRACK_LOCK_PROTOCOL: '2' },
   })
@@ -176,7 +180,7 @@ try {
   const text = '{"note":"Check ~/.claude/settings.json"}'
   let latest: ExpectedRoot = { absent: true }
 
-  if (mode === 'all' || mode === 'roundtrip') {
+  if (mode === 'roundtrip') {
     const first = await save(text, { absent: true }, 1)
     assert.equal(first.result.kind, 'ok', 'real first save receipt')
     assert.equal(first.result.response.seq, 1)
@@ -211,18 +215,22 @@ try {
     assert.deepEqual(operations, [], 'non-object failure occurs before writing an object')
   }
 
-  if (mode === 'all' || mode === 'before-write' || mode === 'during-write') {
+  // Keep the timeout on an existing root as well as the isolated first-write case.
+  if (mode === 'before-write' || mode === 'during-write' || (mode === 'roundtrip' && requested === 'all')) {
     const blocked = pause()
     const published = readdirSync(objects).sort()
     operations.length = 0
-    if (mode === 'before-write') pauseRead = blocked.wait
-    else pauseWrite = blocked.wait
+    if (mode === 'before-write') io.pauseRead = blocked.wait
+    else io.pauseWrite = blocked.wait
     const startedAt = performance.now()
     const pending = save('{"note":"cancelled"}', latest, 'seq' in latest ? latest.seq + 1 : 1)
     await Promise.race([blocked.reached, pending.then(({ result }) => {
       throw new Error('save never reached the blocked I/O: ' + JSON.stringify(result))
     })])
-    if (mode === 'before-write') expire!()
+    if (mode === 'before-write') {
+      assert(io.expire, 'the save armed its deadline')
+      io.expire()
+    }
     const { result } = await pending
     if (mode !== 'before-write') assert(performance.now() - startedAt >= 7990, 'real eight-second timeout elapsed')
     assert.equal(result.kind, 'pending', 'deadline leaves the save pending')
@@ -231,11 +239,23 @@ try {
     await setImmediate()
     assert.deepEqual(operations, mode === 'before-write' ? [] : ['write'], 'cancelled save starts no write or rename after its deadline')
     assert.deepEqual(readdirSync(objects).sort(), published, 'cancelled save leaves no new object or temporary file')
-    await children.at(-1)!.stop()
+    const active = children.at(-1)
+    assert(active, 'the save started its helper')
+    await active.stop()
     assert.equal(readdirSync(locks).some(name => name.startsWith('.history-')), false, 'cancelled save leaves no native grant')
   }
-  console.log(`real Track/Python history ${mode} passed (OS FIXTURE)`)
-} finally {
-  await Promise.allSettled(children.map(child => child.stop()))
-  rmSync(config, { recursive: true, force: true })
+}
+
+assert(requested === 'all' || modes.some(mode => mode === requested), 'unknown check mode')
+for (const mode of modes) {
+  if (requested !== 'all' && requested !== mode) continue
+  const config = realpathSync(mkdtempSync(join(tmpdir(), 'track-history-native-')))
+  const children: Child[] = []
+  try {
+    await checkMode(mode, config, children)
+    console.log(`real Track/Python history ${mode} passed (OS FIXTURE)`)
+  } finally {
+    await Promise.allSettled(children.map(child => child.stop()))
+    rmSync(config, { recursive: true, force: true })
+  }
 }

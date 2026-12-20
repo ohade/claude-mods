@@ -163,6 +163,49 @@ class CollectPinTests(CollectFixture):
         self.assert_refusal(completed, response, "P9", "v3 history damaged")
         self.assertFalse(self.root_of(session).exists(), "P9: nothing was restored")
 
+    def trashed_root_and_object(self):
+        session, _ = self.save_at("restore", now_ms() - 8 * DAY_MS)
+        self.collected("restore")
+        [entry] = self.trash_entries()
+        [name] = self.objects()
+        request = {"v": 3, "op": "restore", "store": self.store, "session_id": session, "entry": entry}
+        return request, self.namespace() / "objects" / name
+
+    def assert_restore_refused(self, request, reason):
+        before = self.inventory()
+        child = self.spawn([sys.executable, str(HISTORY), "restore"], data=compact(request))
+        completed = child.finish()
+        response = self.parse_response(completed, request, "standalone restore")
+        self.assert_refusal(completed, response, "standalone restore", reason)
+        self.assertEqual(self.inventory(), before, "refusal keeps the entry in trash and leaves roots untouched")
+
+    def test_restore_refuses_missing_object(self):
+        request, path = self.trashed_root_and_object()
+        path.unlink()
+        self.assert_restore_refused(request, "object absent")
+
+    def test_restore_refuses_wrong_object_size(self):
+        request, path = self.trashed_root_and_object()
+        with path.open("ab") as body:
+            body.write(b" ")
+        self.assert_restore_refused(request, "object size differs")
+
+    def test_restore_refuses_object_mode_0644(self):
+        request, path = self.trashed_root_and_object()
+        path.chmod(0o644)
+        self.assert_restore_refused(request, "file mode is not 0600")
+
+    def test_restore_refuses_hard_linked_object(self):
+        request, path = self.trashed_root_and_object()
+        os.link(path, self.scratch / "second-link")
+        self.assert_restore_refused(request, "single-link regular file")
+
+    def test_restore_refuses_symlinked_object(self):
+        request, path = self.trashed_root_and_object()
+        target = path.rename(self.scratch / "original")
+        path.symlink_to(target)
+        self.assert_restore_refused(request, "single-link regular file")
+
 
 class CollectReworkPinTests(CollectFixture):
     """Refuter r1 rows: a failed recheck keeps its root instead of refusing after a rename."""
