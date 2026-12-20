@@ -1,13 +1,12 @@
 """TRACK-39 safety regression FIXTUREs using real isolated subprocesses.
 
 These checks reject permissive wire decoding, creation before unsafe-sibling
-preflight, and lexical-path publication after namespace substitution. No LIVE
-engine or user config is involved. Frozen fixture helpers remain unchanged.
+preflight, and root publication after namespace substitution. No LIVE engine
+or user config is involved.
 """
 from contextlib import contextmanager
 import os
 from pathlib import Path
-import select
 import stat
 import sys
 import tempfile
@@ -101,7 +100,7 @@ class HistorySafetyTests(HistoryFixture):
         self.assert_unsafe_sibling_refused("roots", "mode")
 
     @contextmanager
-    def paused_before_object_open(self, request):
+    def paused_before_root_validation(self, request):
         """Keep both FIFO endpoints owned and bound every child wait."""
         ready = self.scratch / ("ready-" + uuid.uuid4().hex)
         go = self.scratch / ("go-" + uuid.uuid4().hex)
@@ -112,12 +111,11 @@ class HistorySafetyTests(HistoryFixture):
         child = None
         try:
             go_fd = os.open(go, os.O_RDWR | os.O_NONBLOCK)
-            child = self.spawn([sys.executable, str(RUNNER), str(HISTORY),
-                                "--ready", str(ready), "--go", str(go)], data=compact(request))
-            readable, _, _ = select.select([ready_fd], [], [], 10)
-            self.assertTrue(readable, "publication setup: object-publish pause timed out")
-            self.assertEqual(os.read(ready_fd, 4096), b"paused before-object-publish\n",
-                             "publication setup: exact before-publish handshake")
+            child = self.spawn_history([sys.executable, str(RUNNER), str(HISTORY),
+                                        "--ready", str(ready), "--go", str(go)], request)
+            self.assertTrue(child.wait_ready(ready_fd, 10), "publication setup: root validation pause timed out")
+            self.assertEqual(os.read(ready_fd, 4096), b"paused before-root-validation\n",
+                             "publication setup: exact root validation handshake")
 
             def resume():
                 self.assertEqual(os.write(go_fd, b"go\n"), 3, "publication: go handshake")
@@ -142,8 +140,8 @@ class HistorySafetyTests(HistoryFixture):
                          "positive control: fresh helper reads published content")
 
     def test_publication_namespace_substitution(self):
-        # Wrong implementation rejected: absolute lexical publication followed
-        # only by a late namespace check can refuse after an escaped write.
+        # Track's approved path-based object write cannot pin the folder. Swap
+        # it after that write to test the helper's remaining root guarantee.
         store = self.prepare("publication substitution")
         request = self.save_request(store)
         namespace = self.root_path(store).parent.parent
@@ -154,7 +152,10 @@ class HistorySafetyTests(HistoryFixture):
         marker.write_bytes(b"outside fixture must remain byte-identical")
         marker.chmod(0o600)
         before = snapshot_tree(outside)
-        with self.paused_before_object_open(request) as (child, resume):
+        with self.paused_before_root_validation(request) as (child, resume):
+            objects = list((namespace / "objects").iterdir())
+            self.assertEqual(len(objects), 1, "setup: native body published before root validation")
+            self.assertEqual(objects[0].read_text(encoding="utf-8"), request["ledger_text"])
             namespace.rename(moved)
             namespace.symlink_to(outside, target_is_directory=True)
             self.assertTrue(namespace.is_symlink(), "publication setup: lexical path substituted")
@@ -167,4 +168,4 @@ class HistorySafetyTests(HistoryFixture):
         self.assertFalse((outside / "roots").exists(),
                          "substitution must not commit a successful root outside")
         self.assertEqual(snapshot_tree(outside), before,
-                         "publication must not add outside files or change outside bytes/modes")
+                         "root commit must not add outside files or change outside bytes/modes")

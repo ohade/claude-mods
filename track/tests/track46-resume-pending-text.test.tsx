@@ -5,8 +5,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { ProcessRunResult } from 'claude-code'
 import type { Ledger } from '../types'
-import { EMPTY, atomStore, blobPool, logs, pane, pluginStore, trackPrompt } from './kit'
+import { EMPTY, atomStore, blobPool, logs, pane, pluginStore, trackPrompt, settleUntil } from './kit'
 import type { Engine, On } from './kit'
+import { historyTestTransport } from './helpers/history-test-transport'
 
 const CONFIG = '/fixture/config'
 const SESSION = '46464646-7777-4000-8000-000000000007'
@@ -37,16 +38,16 @@ const fixture = (on: On, fault: 'resolve-unknown' | 'bind-refused') => {
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
   on('env.get', { name: /^TRACK_HISTORY_V3$/ }, () => ({ value: '1' }))
   logs(on)
-  on('process.run', { argv: /\/hooks\/history\.py$/ }, async (_, event) => {
-    const op = event.argv[2]
+  historyTestTransport(on, CONFIG, async ({ argv }) => {
+    const op = argv[2]
     if (op === 'bind') {
-      return { value: fault === 'bind-refused'
+      return fault === 'bind-refused'
         ? reply({ ok: false, protocol: 3, op, phase: 'precommit', reason: 'fixture bind refused' }, 1)
-        : reply({ ok: true, protocol: 3, op, store: KEY }) }
+        : reply({ ok: true, protocol: 3, op, store: KEY })
     }
     // The resolve receipt is lost: whether the earlier save committed stays unknown.
     if (op === 'resolve') throw new Error('fixture resolve receipt lost')
-    return { value: reply({ ok: true, protocol: 3, op, state: 'absent' }) }
+    return reply({ ok: true, protocol: 3, op, state: 'absent' })
   })
   return { clock, durability }
 }
@@ -54,7 +55,7 @@ const fixture = (on: On, fault: 'resolve-unknown' | 'bind-refused') => {
 const drive = async <T,>(clock: { settle: () => Promise<void>; advance: (ms: number) => Promise<void> }, call: Promise<T>): Promise<T> => {
   let finished = false
   void call.then(() => { finished = true }, () => { finished = true })
-  await clock.settle()
+  await settleUntil(clock, () => finished)
   if (!finished) await clock.advance(10000)
   return call
 }

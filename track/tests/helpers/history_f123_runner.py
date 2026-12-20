@@ -24,11 +24,11 @@ def parse_arguments():
     parser.add_argument("--root", required=True)
     parser.add_argument("--object")
     parser.add_argument("--trace", required=True)
-    parser.add_argument("--pause-at", choices=("before-object-publish", "before-link"))
+    parser.add_argument("--pause-at", choices=("before-object-publish", "after-native-publish"))
     parser.add_argument("--ready")
     parser.add_argument("--go")
     parser.add_argument("--remove-root-on-revalidate", action="store_true")
-    parser.add_argument("--fail-objects-dir-fsync", action="store_true")
+    parser.add_argument("--fail-root-file-fsync", action="store_true")
     arguments = parser.parse_args()
     if bool(arguments.pause_at) != bool(arguments.ready and arguments.go):
         parser.error("--pause-at requires both --ready and --go")
@@ -90,31 +90,25 @@ def pause(arguments, trace, object_path):
 
 
 def patch_publication(module, arguments, trace):
-    if arguments.pause_at is None:
+    if arguments.object is None:
         return
-    original_publish = module.blob_fs.publish
-    original_link = os.link
+    original_check = module.check_native_object
+    original_transfer = module.transfer_native
 
-    def publish(directory, checksum, text, **kwargs):
-        object_path = os.path.join(directory, checksum + ".json")
-        if object_path != arguments.object:
-            raise RuntimeError("F1 pause did not reach the specified fixture object")
+    def check(*args, **kwargs):
         if arguments.pause_at == "before-object-publish":
-            pause(arguments, trace, object_path)
-        else:
-            kwargs["before_link"] = lambda: pause(arguments, trace, object_path)
-        return original_publish(directory, checksum, text, **kwargs)
+            pause(arguments, trace, arguments.object)
+        return original_check(*args, **kwargs)
 
-    def link(source, destination, *args, **kwargs):
-        try:
-            return original_link(source, destination, *args, **kwargs)
-        except FileExistsError:
-            if destination == Path(arguments.object).name:
-                append_event(trace, "collision-file-exists", object_path=arguments.object)
-            raise
+    def transfer(*args, **kwargs):
+        answer = original_transfer(*args, **kwargs)
+        append_event(trace, "native-object-verified", object_path=arguments.object)
+        if arguments.pause_at == "after-native-publish":
+            pause(arguments, trace, arguments.object)
+        return answer
 
-    module.blob_fs.publish = publish
-    os.link = link
+    module.check_native_object = check
+    module.transfer_native = transfer
 
 
 def patch_root_disappearance(module, arguments, trace):
@@ -145,37 +139,39 @@ def patch_root_disappearance(module, arguments, trace):
 def patch_barriers(module, arguments, trace):
     if arguments.object is None:
         return
-    object_path = Path(arguments.object)
-    objects_identity = object_path.parent.stat()
     roots_identity = Path(arguments.root).parent.stat()
     original_fsync = os.fsync
     original_rename = os.rename
+    original_write = module.transactions.write_all
+    root_marker = None
 
-    def fsync(descriptor):
+    def write(descriptor, data):
+        nonlocal root_marker
+        candidate = json.loads(data)
+        if isinstance(candidate, dict) and candidate.get("v") == 3 and "recent" in candidate:
+            root_marker = os.fstat(descriptor)
+        return original_write(descriptor, data)
+
+    def fsync(descriptor) -> None:
         info = os.fstat(descriptor)
-        is_objects_directory = module.transactions.same_file(info, objects_identity)
-        if is_objects_directory:
-            append_event(trace, "objects-dir-fsync-attempt", object_path=str(object_path))
-            if arguments.fail_objects_dir_fsync:
-                append_event(trace, "objects-dir-fsync-failed", object_path=str(object_path))
-                raise OSError(errno.EIO, "F3 injected objects directory fsync failure")
-        result = original_fsync(descriptor)
-        if is_objects_directory:
-            append_event(trace, "objects-dir-fsync", object_path=str(object_path))
-        elif stat.S_ISREG(info.st_mode) and object_path.exists():
-            if module.transactions.same_file(info, object_path.stat()):
-                append_event(trace, "object-file-fsync", object_path=str(object_path))
-        return result
+        if root_marker is not None and module.transactions.same_file(info, root_marker):
+            if arguments.fail_root_file_fsync:
+                append_event(trace, "root-file-fsync-failed", root_path=arguments.root)
+                raise OSError(errno.EIO, "F3 injected root file fsync failure")
+            append_event(trace, "root-file-fsync", root_path=arguments.root)
+        if module.transactions.same_file(info, roots_identity):
+            append_event(trace, "roots-dir-fsync", root_path=arguments.root)
+        original_fsync(descriptor)
 
-    def rename(source, destination, *args, **kwargs):
-        directory = kwargs.get("dst_dir_fd")
-        if (destination == Path(arguments.root).name and directory is not None
-                and module.transactions.same_file(os.fstat(directory), roots_identity)):
+    def rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None) -> None:
+        if (dst == Path(arguments.root).name and dst_dir_fd is not None
+                and module.transactions.same_file(os.fstat(dst_dir_fd), roots_identity)):
             append_event(trace, "root-rename", root_path=arguments.root)
-        return original_rename(source, destination, *args, **kwargs)
+        original_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     os.fsync = fsync
     os.rename = rename
+    module.transactions.write_all = write
 
 
 def main():

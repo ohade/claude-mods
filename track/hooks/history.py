@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Opt-in v3 history roots, fenced under the protocol-2 store mutex.
 
-The engine store supplies only a bind nonce. History content lives exclusively
-in a verified config namespace, and every copy or mutation holds store.lock.
+Track reads and writes ledger bytes. This helper holds store.lock across those
+calls and checks and commits only metadata in the verified config namespace.
 This module does no work at import time beyond loading its adjacent libraries.
 """
 from contextlib import contextmanager, ExitStack
@@ -31,7 +31,6 @@ def load_adjacent(name, filename):
 
 
 transactions = load_adjacent("track_history_transactions", "write_transactions.py")
-blob_fs = load_adjacent("track_history_blob_fs", "blob-fs.py")
 
 MAX_REQUEST = 3 * 1024 * 1024
 MAX_LEDGER = 1024 * 1024
@@ -219,9 +218,10 @@ def validate_request(request, operation):
     common = {"v", "op"}
     fields = {
         "bind": {"plugin", "nonce"},
+        "complete": {"nonce", "answer"},
         "read": {"store", "session_id"},
         "save": {"store", "session_id", "module_token", "request_id", "expect", "generation",
-                 "checkpoint", "savedAt", "ledger_text"},
+                 "checkpoint", "savedAt", "object"},
         "resolve": {"store", "session_id", "module_token", "request_id", "expect", "resolve_id"},
         "collect": {"store", "protected", "dry_run", "limit"},
         "restore": {"store", "session_id", "entry"},
@@ -231,6 +231,18 @@ def validate_request(request, operation):
     if operation == "bind":
         require(matches(PLUGIN, request["plugin"]) and matches(HEX, request["nonce"]),
                 "invalid bind identity")
+        return
+    if operation == "complete":
+        answer = request["answer"]
+        require(matches(HEX, request["nonce"]) and isinstance(answer, dict)
+                and type(answer.get("ok")) is bool, "invalid native history receipt")
+        if "matches" in answer:
+            require(exact_keys(answer, ("ok", "matches")) and answer["ok"]
+                    and isinstance(answer["matches"], list) and len(answer["matches"]) <= 4
+                    and all(matches(STORE_KEY, key) for key in answer["matches"]),
+                    "invalid native history bind result")
+        else:
+            require(exact_keys(answer, ("ok",)), "invalid native history receipt")
         return
     if operation == "collect":
         protected = request["protected"]
@@ -258,10 +270,10 @@ def validate_request(request, operation):
     validate_checkpoint(request["checkpoint"], request["session_id"])
     require(type(request["savedAt"]) in (int, float) and math.isfinite(request["savedAt"]),
             "invalid savedAt")
-    text = request["ledger_text"]
-    require(isinstance(text, str), "ledger is not text")
-    require(len(text.encode("utf-8")) <= MAX_LEDGER, "ledger too large")
-    require(isinstance(parse_json(text), dict), "ledger is not a JSON object")
+    reference = request["object"]
+    require(exact_keys(reference, ("checksum", "bytes")) and matches(HEX, reference["checksum"]),
+            "invalid object reference")
+    require(safe_integer(reference["bytes"], 0, MAX_LEDGER), "ledger too large")
 
 
 def engine_filename(storage_id):
@@ -289,13 +301,13 @@ def enter_directory(handles, name, parent, device, *, private=False, create=Fals
 
 
 @contextmanager
-def lock_namespace(config):
+def lock_namespace(config, *, create=True):
     with ExitStack() as handles:
         anchor = handles.enter_context(transactions.open_directory(config))
         device = os.fstat(anchor).st_dev
-        state = enter_directory(handles, "state", anchor, device, create=True)
-        track = enter_directory(handles, "track", state, device, create=True)
-        locks = enter_directory(handles, "locks", track, device, private=True, create=True)
+        state = enter_directory(handles, "state", anchor, device, create=create)
+        track = enter_directory(handles, "track", state, device, create=create)
+        locks = enter_directory(handles, "locks", track, device, private=True, create=create)
         yield {"anchor": anchor, "state": state, "track": track, "locks": locks}
 
 
@@ -345,7 +357,7 @@ def verify_directories(config, key, directories):
             opened[label] = descriptor
 
 
-def read_leaf(directory, name, limit, *, sync=False):
+def read_leaf(directory, name, limit):
     with transactions.open_leaf(directory, name) as descriptor:
         before = transactions.revalidate_leaf(directory, name, descriptor)
         require(stat.S_IMODE(before.st_mode) == 0o600, "file mode is not 0600")
@@ -355,19 +367,11 @@ def read_leaf(directory, name, limit, *, sync=False):
         require(len(data) <= limit and len(data) == after.st_size
                 and (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
                 == (after.st_size, after.st_mtime_ns, after.st_ctime_ns), "file changed while reading")
-        if sync:
-            os.fsync(descriptor)
-            os.fsync(directory)
-            require(os.pread(descriptor, limit + 1, 0) == data, "file changed while syncing")
-            synced = transactions.revalidate_leaf(directory, name, descriptor, before)
-            require((after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-                    == (synced.st_mode, synced.st_size, synced.st_mtime_ns, synced.st_ctime_ns),
-                    "file changed while syncing")
         return data
 
 
-def scan_bind(anchor, plugin, nonce):
-    matches_found = []
+def bind_candidates(anchor, plugin):
+    candidates = {}
     identities = set()
     for kind in ("plugins", "cowork_plugins"):
         with ExitStack() as handles:
@@ -397,24 +401,105 @@ def scan_bind(anchor, plugin, nonce):
             for source in ("inline", "skills-dir"):
                 name = engine_filename(plugin + "@" + source)
                 try:
-                    with transactions.open_leaf(store, name) as descriptor:
-                        info = transactions.revalidate_leaf(store, name, descriptor)
-                        require(info.st_size <= MAX_STORE, "store identity unproven")
-                        data = os.pread(descriptor, MAX_STORE + 1, 0)
-                        require(len(data) <= MAX_STORE and len(data) == info.st_size,
-                                "store identity unproven")
-                        value = parse_json(data)
-                        transactions.revalidate_leaf(store, name, descriptor, info)
+                    info = os.stat(name, dir_fd=store, follow_symlinks=False)
                 except FileNotFoundError:
                     continue
-                require(isinstance(value, dict), "store identity unproven")
-                binding = value.get("v3:bind")
-                if (exact_keys(binding, ("v", "nonce")) and type(binding["v"]) is int
-                        and binding["v"] == 1 and binding["nonce"] == nonce):
-                    matches_found.append(kind + "--" + name[:-5])
-    require(matches_found, "store identity unproven")
-    require(len(matches_found) == 1, "store identity ambiguous")
-    return matches_found[0]
+                transactions.validate_leaf(info)
+                require(info.st_size <= MAX_STORE, "store identity unproven")
+                candidates[kind + "--" + name[:-5]] = (identity, file_stamp(info))
+    return candidates
+
+
+def file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def object_stamp(directories, reference, *, missing_ok=False):
+    if reference is None:
+        return None
+    try:
+        info = os.stat(reference["checksum"] + ".json", dir_fd=directories["objects"],
+                       follow_symlinks=False)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise HistoryError("v3 history damaged: object absent") from None
+    transactions.validate_leaf(info)
+    require(stat.S_IMODE(info.st_mode) == 0o600, "file mode is not 0600")
+    require(info.st_size == reference["bytes"], "v3 history damaged: object size differs")
+    return file_stamp(info)
+
+
+def transfer_native(request, locks, parent, disconnected, **work):
+    """Keep the flock while Track does I/O. Only a nonce-bound metadata reply can finish."""
+    nonce = secrets.token_hex(32)
+    prefix = ".history-" + nonce
+    name = prefix + ".complete"
+    directory = locks["locks"]
+    identity = {"protocol": 3, "op": request["op"]}
+    if "request_id" in request:
+        identity["request_id"] = request["request_id"]
+    with transactions.open_leaf(directory, prefix + ".grant", writable=True, create=True, exclusive=True):
+        pass
+    deadline = time.monotonic() + 8
+    try:
+        emit({**identity, "phase": "native", "nonce": nonce, **work})
+        while transactions.owner_connected(parent, disconnected):
+            require(time.monotonic() < deadline, "native history operation timed out")
+            try:
+                with transactions.open_leaf(directory, name) as descriptor:
+                    info = transactions.revalidate_leaf(directory, name, descriptor)
+                    require(stat.S_IMODE(info.st_mode) == 0o600, "invalid native receipt mode")
+                    data = os.pread(descriptor, 4097, 0)
+                    require(len(data) <= 4096, "native history receipt too large")
+                    if data.endswith(b"\n"):
+                        transactions.revalidate_leaf(directory, name, descriptor, info)
+                        answer = parse_json(data)
+                        require(isinstance(answer, dict), "invalid native history receipt")
+                        require(transactions.owner_connected(parent, disconnected), "lock owner is no longer connected")
+                        require(answer.get("ok") is True, "native history operation refused")
+                        return answer
+            except FileNotFoundError:
+                pass
+            disconnected.poll(20)
+        raise HistoryError("lock owner is no longer connected")
+    finally:
+        for temporary in (prefix + ".grant", name):
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+
+
+def complete_native(config, request):
+    """Accept only status metadata for a grant that is still open."""
+    prefix = ".history-" + request["nonce"]
+    name = prefix + ".complete"
+    with lock_namespace(config, create=False) as locks:
+        directory = locks["locks"]
+        with transactions.open_leaf(directory, prefix + ".grant") as grant:
+            with transactions.open_leaf(directory, name, writable=True, create=True, exclusive=True) as receipt:
+                try:
+                    transactions.revalidate_leaf(directory, prefix + ".grant", grant)
+                    transactions.write_all(receipt, encode(request["answer"]) + b"\n")
+                except (OSError, transactions.TransactionError):
+                    os.unlink(name, dir_fd=directory)
+                    raise
+    emit({"ok": True, "protocol": 3, "op": "complete", "nonce": request["nonce"]})
+
+
+def scan_bind(anchor, plugin, transfer):
+    candidates = bind_candidates(anchor, plugin)
+    if not candidates:
+        raise HistoryError("store identity unproven")
+    answer = transfer(candidates=list(candidates))
+    found = answer.get("matches")
+    require(exact_keys(answer, ("ok", "matches")) and isinstance(found, list)
+            and all(isinstance(key, str) and key in candidates for key in found), "store identity unproven")
+    require(bind_candidates(anchor, plugin) == candidates, "store identity changed")
+    require(found, "store identity unproven")
+    require(len(found) == 1, "store identity ambiguous")
+    return found[0]
 
 
 def acquire_shared(descriptor, busy_reason, parent, disconnected):
@@ -436,29 +521,21 @@ def read_current(directories, session):
         try:
             os.stat(name, dir_fd=directories["roots"], follow_symlinks=False)
         except FileNotFoundError:
-            return None, None, None
+            return None, None
         raw = read_leaf(directories["roots"], name, MAX_ROOT)
         root = parse_json(raw)
         validate_root(root, session)
         require(encode(root) == raw, "root is not compact UTF-8 JSON")
-        text = None
-        if root["object"] is not None:
-            reference = root["object"]
-            data = read_leaf(directories["objects"], reference["checksum"] + ".json", MAX_LEDGER)
-            require(len(data) == reference["bytes"]
-                    and hashlib.sha256(data).hexdigest() == reference["checksum"], "object checksum differs")
-            text = data.decode("utf-8")
-            require(isinstance(parse_json(text), dict), "object is not a JSON object")
-        return root, hashlib.sha256(raw).hexdigest(), text
+        return root, hashlib.sha256(raw).hexdigest()
     except (HistoryError, transactions.TransactionError, OSError, ValueError, UnicodeError) as error:
         raise HistoryError("v3 history damaged: " + str(error)) from error
 
 
-def read_response(root, digest, text):
+def read_response(root, digest):
     if root is None:
         return {"ok": True, "protocol": 3, "op": "read", "state": "absent"}
     return {"ok": True, "protocol": 3, "op": "read", "state": "valid",
-            "root": root, "root_sha256": digest, "ledger_text": text}
+            "root": root, "root_sha256": digest}
 
 
 def expectation_matches(expect, root, digest):
@@ -476,9 +553,9 @@ def build_root(request, current, owner, *, fence=False):
         content = {key: current[key] if current else None
                    for key in ("generation", "checkpoint", "savedAt", "object")}
     else:
-        data = request["ledger_text"].encode("utf-8")
         content = {key: request[key] for key in ("generation", "checkpoint", "savedAt")}
-        content["object"] = {"checksum": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        reference = request["object"]
+        content["object"] = {"checksum": reference["checksum"], "bytes": reference["bytes"]}
     root = {"v": 3, "session_id": request["session_id"], "seq": sequence,
             **content, "request_id": identifier,
             "recent": (current["recent"][-7:] if current else []) + [entry],
@@ -496,49 +573,6 @@ def check_revision(request, current):
     expected_revision = previous["revision"] + (
         request["checkpoint"].get("checksum") != previous.get("checksum"))
     require(request["checkpoint"]["revision"] == expected_revision, "checkpoint revision does not match")
-
-
-def publish_object(directories, object_path, checksum, text):
-    name = checksum + ".json"
-    data = text.encode("utf-8")
-    pinned_objects = directories["objects"]
-    pinned_identity = os.fstat(pinned_objects)
-
-    def require_pinned_objects(descriptor):
-        info = os.fstat(descriptor)
-        transactions.validate_directory(info, private=True)
-        require(transactions.same_file(info, pinned_identity)
-                and info.st_dev == os.fstat(directories["anchor"]).st_dev,
-                "object directory changed")
-
-    def open_pinned_objects(directory):
-        require(directory == object_path, "unexpected object directory")
-        require_pinned_objects(pinned_objects)
-        return os.dup(pinned_objects)
-
-    def accept_pinned_existing(dir_fd, supplied_name, supplied_data):
-        require_pinned_objects(dir_fd)
-        require(supplied_name == name and supplied_data == data, "unexpected object publication")
-        try:
-            os.stat(supplied_name, dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return False  # Only the initial pathname lookup can establish absence.
-        require(read_leaf(dir_fd, supplied_name, MAX_LEDGER) == data, "existing object differs")
-        return True
-
-    # This fresh process handles one request; the publisher owns its duplicate.
-    original_open_dir = blob_fs.open_dir
-    original_accept_existing = blob_fs.accept_existing
-    try:
-        blob_fs.open_dir = open_pinned_objects
-        blob_fs.accept_existing = accept_pinned_existing
-        blob_fs.publish(object_path, checksum, text)
-    finally:
-        blob_fs.open_dir = original_open_dir
-        blob_fs.accept_existing = original_accept_existing
-    # Reuse must establish the same object-before-root barrier as a fresh publish.
-    require(read_leaf(pinned_objects, name, MAX_LEDGER, sync=True) == data,
-            "published object differs")
 
 
 def commit_root(directories, root, mutation):
@@ -561,18 +595,36 @@ def commit_root(directories, root, mutation):
                 pass  # The exclusive temp was never created or was already renamed.
 
 
-def run_history(request, config, directories, owner, mutation):
+def check_native_object(config, store, directories, transfer, reference, root=None, digest=None, candidate=None):
+    """Keep checks on owner/mode/link/size and metadata identity without opening body bytes."""
+    verify_directories(config, store, directories)
+    previous = object_stamp(directories, reference)
+    existing = object_stamp(directories, candidate, missing_ok=True)
+    # Preserve the previous bound for a read reply, whose ledger string is now local.
+    read_bytes = len(encode({**read_response(root, digest), "ledger_text": ""})) + 1 if root else 0
+    answer = transfer(current=reference, read_bytes=read_bytes)
+    require(exact_keys(answer, ("ok",)), "invalid native history receipt")
+    verify_directories(config, store, directories)
+    require(object_stamp(directories, reference) == previous, "v3 history damaged: object changed")
+    published = object_stamp(directories, candidate)
+    require(existing is None or published == existing, "existing object changed")
+
+
+def run_history(request, config, directories, owner, mutation, transfer, verify_owner):
     operation = request["op"]
     session = request["session_id"]
     try:
-        current, digest, text = read_current(directories, session)
+        current, digest = read_current(directories, session)
     except (transactions.TransactionError, OSError) as error:
         raise HistoryError("v3 history damaged: " + str(error)) from error
+    reference = current["object"] if current else None
     if operation == "read":
-        response = read_response(current, digest, text)
-        require(len(encode(response)) + 1 <= MAX_RESPONSE, "v3 history damaged: read response too large")
+        if reference is not None:
+            check_native_object(config, request["store"], directories, transfer, reference, current, digest)
+            require(read_current(directories, session) == (current, digest), "v3 history damaged: root changed")
+            verify_owner()
         verify_directories(config, request["store"], directories)
-        return response
+        return read_response(current, digest)
     if operation == "resolve":
         outcome = None
         for entry in current["recent"] if current else []:
@@ -585,6 +637,10 @@ def run_history(request, config, directories, owner, mutation):
         if outcome is None and not expectation_matches(request["expect"], current, digest):
             outcome = "superseded"
         if outcome is not None:
+            if reference is not None:
+                check_native_object(config, request["store"], directories, transfer, reference, current, digest)
+                require(read_current(directories, session) == (current, digest), "v3 history damaged: root changed")
+                verify_owner()
             return {"ok": True, "protocol": 3, "op": operation, "request_id": request["request_id"],
                     "outcome": outcome, "seq": current["seq"] if current else None, "root_sha256": digest}
     else:
@@ -593,13 +649,12 @@ def run_history(request, config, directories, owner, mutation):
     root = build_root(request, current, owner, fence=operation == "resolve")
     raw = encode(root)
     new_digest = hashlib.sha256(raw).hexdigest()
-    ledger = text if operation == "resolve" else request["ledger_text"]
-    require(len(encode(read_response(root, new_digest, ledger))) + 1 <= MAX_RESPONSE, "ledger too large")
+    candidate = root["object"] if operation == "save" else None
+    if reference is not None or candidate is not None:
+        check_native_object(config, request["store"], directories, transfer, reference, root, new_digest, candidate)
     verify_directories(config, request["store"], directories)
-    if operation == "save":
-        object_path = os.path.join(config, "state", "track", "v3", request["store"], "objects")
-        publish_object(directories, object_path, root["object"]["checksum"], ledger)
-        verify_directories(config, request["store"], directories)
+    require(read_current(directories, session) == (current, digest), "stale request")
+    verify_owner()
     commit_root(directories, root, mutation)
     response = {"ok": True, "protocol": 3, "op": operation, "request_id": request["request_id"],
                 "seq": root["seq"], "root_sha256": new_digest}
@@ -835,7 +890,7 @@ def collect_changes(request, config, directories, locks, handles, mutation, list
             "purged_trash": purged_trash, "purged_objects": purged_objects, "kept": kept, "more": more}
 
 
-def run_restore(request, config, directories, mutation):
+def run_restore(request, config, directories, mutation, transfer, verify_owner):
     """Moves one trash entry back to its root while that root is absent."""
     session, entry = request["session_id"], request["entry"]
     name = session + ".json"
@@ -856,12 +911,17 @@ def run_restore(request, config, directories, mutation):
             raw, root, digest = stored_root(trash, entry, session)
             require(root["seq"] == int(found.group(2)) and digest == found.group(3), "trash entry name differs")
             if root["object"] is not None:
-                checksum = root["object"]["checksum"]
-                data = read_leaf(directories["objects"], checksum + ".json", MAX_LEDGER)
-                require(hashlib.sha256(data).hexdigest() == checksum, "object checksum differs")
+                check_native_object(config, request["store"], directories, transfer, root["object"], root, digest)
         except (HistoryError, transactions.TransactionError, OSError, ValueError, UnicodeError) as error:
             raise HistoryError("v3 history damaged: " + str(error)) from error
         verify_trash(config, request["store"], directories, trash)
+        require(stored_root(trash, entry, session)[2] == digest, "v3 history damaged: trash entry changed")
+        try:
+            os.stat(name, dir_fd=directories["roots"], follow_symlinks=False)
+            raise HistoryError("root exists")
+        except FileNotFoundError:
+            pass
+        verify_owner()
         os.rename(entry, name, src_dir_fd=trash, dst_dir_fd=directories["roots"])
         mutation["committed"] = True
         os.fsync(directories["roots"])
@@ -873,6 +933,9 @@ def run_locked(request, mutation):
     config = transactions.selected_config()
     parent = os.getppid()
     operation = request["op"]
+    if operation == "complete":
+        complete_native(config, request)
+        return
     owner = transactions.capture_identity()[0] if operation in ("save", "resolve") else None
     with transactions.output_disconnects() as disconnected, lock_namespace(config) as locks:
         with ExitStack() as handles:
@@ -888,8 +951,18 @@ def run_locked(request, mutation):
             transactions.revalidate_leaf(locks["locks"], "store.lock", store)
             if lease is not None:
                 transactions.require_lease(locks["locks"], name, lease, request["module_token"])
+            def transfer(**work):
+                return transfer_native(request, locks, parent, disconnected, **work)
+
+            def verify_owner():
+                require(transactions.owner_connected(parent, disconnected), "lock owner is no longer connected")
+                transactions.revalidate_leaf(locks["locks"], "store.lock", store)
+                if lease is not None:
+                    transactions.require_lease(locks["locks"], name, lease, request["module_token"])
+
             if operation == "bind":
-                key = scan_bind(locks["anchor"], request["plugin"], request["nonce"])
+                key = scan_bind(locks["anchor"], request["plugin"], transfer)
+                verify_owner()
                 with history_namespace(config, key, locks, create=True):
                     emit({"ok": True, "protocol": 3, "op": operation, "store": key})
             else:
@@ -897,15 +970,15 @@ def run_locked(request, mutation):
                     if operation == "collect":
                         response = run_collect(request, config, directories, locks, mutation)
                     elif operation == "restore":
-                        response = run_restore(request, config, directories, mutation)
+                        response = run_restore(request, config, directories, mutation, transfer, verify_owner)
                     else:
-                        response = run_history(request, config, directories, owner, mutation)
+                        response = run_history(request, config, directories, owner, mutation, transfer, verify_owner)
                     emit(response)
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("op", choices=("bind", "read", "save", "resolve", "collect", "restore"))
+    parser.add_argument("op", choices=("bind", "read", "save", "resolve", "collect", "restore", "complete"))
     try:
         arguments = parser.parse_args(argv)
     except SystemExit as error:
@@ -921,7 +994,7 @@ def main(argv):
         validate_request(request, operation)
         run_locked(request, mutation)
         return 0
-    except (HistoryError, transactions.TransactionError, blob_fs.PublishError,
+    except (HistoryError, transactions.TransactionError,
             OSError, ValueError, UnicodeError, OverflowError, RecursionError) as error:
         response = {"ok": False, "protocol": 3, "op": operation,
                     "phase": "postcommit" if mutation["committed"] else "precommit",

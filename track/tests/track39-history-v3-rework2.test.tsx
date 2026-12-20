@@ -7,8 +7,9 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { PluginState, ProcessRunResult } from 'claude-code'
 import type { Ledger } from '../types'
 import { describeCheckpoint } from '../hooks/checkpoint'
-import { EMPTY, atomStore, blobPool, logs, pane, pluginStore } from './kit'
+import { EMPTY, atomStore, blobPool, logs, pane, pluginStore, settleUntil } from './kit'
 import type { Engine, On } from './kit'
+import { historyTestTransport } from './helpers/history-test-transport'
 
 const CONFIG = '/fixture/config'
 const SESSION = '39393939-2222-4000-8000-000000000001'
@@ -59,15 +60,14 @@ const fixture = (on: On, options: Options = {}) => {
   const ops: Array<{ op: string; request: Record<string, unknown> }> = []
   const saves: Array<Record<string, unknown>> = []
   const held = new Map<number, Promise<void>>()
-  on('process.run', { argv: /\/hooks\/history\.py$/ }, async (_, event) => {
-    const op = String(event.argv[2])
-    const request = JSON.parse(event.init!.stdin!) as Record<string, unknown>
+  historyTestTransport(on, CONFIG, async ({ argv, request }) => {
+    const op = String(argv[2])
     ops.push({ op, request })
-    if (op === 'bind') return { value: reply({ ok: true, protocol: 3, op, store: KEY }) }
+    if (op === 'bind') return reply({ ok: true, protocol: 3, op, store: KEY })
     if (op === 'read') {
       const root = roots.get(String(request.session_id))
-      return { value: reply(root === undefined ? { ok: true, protocol: 3, op, state: 'absent' }
-        : { ok: true, protocol: 3, op, state: 'valid', root: { seq: root.seq, generation: root.generation, checkpoint: root.checkpoint, savedAt: root.savedAt }, root_sha256: root.hash, ledger_text: root.text }) }
+      return reply(root === undefined ? { ok: true, protocol: 3, op, state: 'absent' }
+        : { ok: true, protocol: 3, op, state: 'valid', root: { seq: root.seq, generation: root.generation, checkpoint: root.checkpoint, savedAt: root.savedAt }, root_sha256: root.hash, ledger_text: root.text })
     }
     if (op === 'save') {
       saves.push(request)
@@ -80,15 +80,15 @@ const fixture = (on: On, options: Options = {}) => {
       const root = { seq, generation: String(request.generation), checkpoint: request.checkpoint, savedAt: Number(request.savedAt), text, hash: await digest(`${seq}:${text}`) }
       roots.set(session, root)
       committed.add(String(request.request_id))
-      if (options.malformedSave?.(ordinal) === true) return { value: reply({ ok: true, protocol: 3, op, request_id: request.request_id }) }
-      return { value: reply({ ok: true, protocol: 3, op, request_id: request.request_id, seq, root_sha256: root.hash }) }
+      if (options.malformedSave?.(ordinal) === true) return reply({ ok: true, protocol: 3, op, request_id: request.request_id })
+      return reply({ ok: true, protocol: 3, op, request_id: request.request_id, seq, root_sha256: root.hash })
     }
     if (op === 'resolve') {
-      return { value: committed.has(String(request.request_id))
+      return committed.has(String(request.request_id))
         ? reply({ ok: true, protocol: 3, op, request_id: request.request_id, outcome: 'committed', seq: roots.get(String(request.session_id))!.seq, root_sha256: roots.get(String(request.session_id))!.hash })
-        : reply({ ok: false, protocol: 3, op, request_id: request.request_id, phase: 'postcommit', reason: 'fixture outcome unknown' }, 1) }
+        : reply({ ok: false, protocol: 3, op, request_id: request.request_id, phase: 'postcommit', reason: 'fixture outcome unknown' }, 1)
     }
-    return { value: reply({ ok: false, protocol: 3, op, phase: 'precommit', reason: 'fixture op unsupported' }, 1) }
+    return reply({ ok: false, protocol: 3, op, phase: 'precommit', reason: 'fixture op unsupported' }, 1)
   })
   // Holds the save with this ordinal until the returned release runs.
   const holdSave = (ordinal: number): (() => void) => {
@@ -114,7 +114,7 @@ type Fixture = ReturnType<typeof fixture>
 const drive = async <T,>(f: Fixture, call: Promise<T>): Promise<T> => {
   let finished = false
   void call.then(() => { finished = true }, () => { finished = true })
-  await f.clock.settle()
+  await settleUntil(f.clock, () => finished)
   if (!finished) await f.clock.advance(DRIVE_MS)
   return call
 }
@@ -159,10 +159,10 @@ test('TRACK-39 V3 RW2b checkpoint resolves a save left pending behind it before 
   await drive(f, call($, 'track_steps', { steps: ['A'] }))
   const release = f.holdSave(2)
   const checkpoint = call($, 'checkpoint', { expected_session: SESSION })
-  await f.clock.settle()
+  await settleUntil(f.clock, () => f.saves.length >= 2)
   expect(f.saves.length, 'RW2b: the checkpoint save is held').toBe(2)
   const later = call($, 'track_steps', { steps: ['B'], after: 'plan:1' })
-  await f.clock.settle()
+  await settleUntil(f.clock, () => f.ledger.value.steps.some(step => step.subject === 'B'))
   release()
   const result = await drive(f, checkpoint)
   await drive(f, later)

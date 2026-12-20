@@ -8,8 +8,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { PluginState, ProcessRunResult } from 'claude-code'
 import type { Ledger } from '../types'
-import { EMPTY, atomStore, blobPool, logs, pluginStore } from './kit'
+import { EMPTY, atomStore, blobPool, logs, pluginStore, settleUntil } from './kit'
 import type { Engine, On } from './kit'
+import { historyTestTransport } from './helpers/history-test-transport'
 
 const CONFIG = '/fixture/config'
 const SESSION = '39393939-3333-4000-8000-000000000001'
@@ -59,19 +60,18 @@ const fixture = (on: On, options: Options = {}) => {
   const committed = new Set<string>()
   const ops: Array<{ op: string; request: Record<string, unknown> }> = []
   const saves: Array<Record<string, unknown>> = []
-  on('process.run', { argv: /\/hooks\/history\.py$/ }, async (_, event) => {
-    const op = String(event.argv[2])
-    const request = JSON.parse(event.init!.stdin!) as Record<string, unknown>
+  historyTestTransport(on, CONFIG, async ({ argv, request }) => {
+    const op = String(argv[2])
     ops.push({ op, request })
     if (op === 'bind') {
       const response = { ok: true, protocol: 3, op, store: KEY }
-      return { value: options.shapeLookup?.(op, response) ?? reply(response) }
+      return options.shapeLookup?.(op, response) ?? reply(response)
     }
     if (op === 'read') {
       const root = roots.get(String(request.session_id))
       const response = root === undefined ? { ok: true, protocol: 3, op, state: 'absent' }
         : { ok: true, protocol: 3, op, state: 'valid', root: { seq: root.seq, generation: root.generation, checkpoint: root.checkpoint, savedAt: root.savedAt }, root_sha256: root.hash, ledger_text: root.text }
-      return { value: options.shapeLookup?.(op, response) ?? reply(response) }
+      return options.shapeLookup?.(op, response) ?? reply(response)
     }
     if (op === 'save') {
       saves.push(request)
@@ -84,17 +84,17 @@ const fixture = (on: On, options: Options = {}) => {
       committed.add(String(request.request_id))
       if (options.loseReceipt?.(ordinal) === true) throw new Error('fixture history receipt lost after commit')
       const response = { ok: true, protocol: 3, op, request_id: request.request_id, seq, root_sha256: root.hash }
-      return { value: options.shapeSave?.(ordinal, response) ?? reply(response) }
+      return options.shapeSave?.(ordinal, response) ?? reply(response)
     }
     if (op === 'resolve') {
       const root = roots.get(String(request.session_id))
       const shaped = options.shapeResolve?.(request, root)
-      if (shaped !== undefined) return { value: shaped }
-      return { value: committed.has(String(request.request_id))
+      if (shaped !== undefined) return shaped
+      return committed.has(String(request.request_id))
         ? reply({ ok: true, protocol: 3, op, request_id: request.request_id, outcome: 'committed', seq: root!.seq, root_sha256: root!.hash })
-        : reply({ ok: false, protocol: 3, op, request_id: request.request_id, phase: 'postcommit', reason: 'fixture outcome unknown' }, 1) }
+        : reply({ ok: false, protocol: 3, op, request_id: request.request_id, phase: 'postcommit', reason: 'fixture outcome unknown' }, 1)
     }
-    return { value: reply({ ok: false, protocol: 3, op, phase: 'precommit', reason: 'fixture op unsupported' }, 1) }
+    return reply({ ok: false, protocol: 3, op, phase: 'precommit', reason: 'fixture op unsupported' }, 1)
   })
   // Sets the atom as a fresh version, as a write from the module would.
   const setDurability = (value: Durability) => {
@@ -112,7 +112,7 @@ type Fixture = ReturnType<typeof fixture>
 const drive = async <T,>(f: Fixture, call: Promise<T>): Promise<T> => {
   let finished = false
   void call.then(() => { finished = true }, () => { finished = true })
-  await f.clock.settle()
+  await settleUntil(f.clock, () => finished)
   if (!finished) await f.clock.advance(DRIVE_MS)
   return call
 }

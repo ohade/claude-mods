@@ -8,7 +8,7 @@ type Reads = { read: (store: string, id: string) => Promise<HistoryRun>; legacy:
 type Reader = (reads: Reads, store: string, id: string) => Promise<View | 'legacy'>
 const id = 'history-view-owner'
 const root = { seq: 4, generation: 'generation', checkpoint: null }
-const valid = (ledger_text: unknown = null): HistoryRun => ({ kind: 'ok', response: { state: 'valid', root, root_sha256: 'root-hash', ledger_text } })
+const valid = (body: unknown = null): HistoryRun => ({ kind: 'ok', response: { state: 'valid', root, root_sha256: 'root-hash' }, body })
 
 export const checkHistoryView = async (reader: Reader): Promise<void> => {
   const calls: string[] = []
@@ -51,12 +51,18 @@ export const checkHistoryView = async (reader: Reader): Promise<void> => {
   assert.equal(JSON.stringify(ledger), before)
   const incompatible = [
     { state: 'damaged' }, { root: undefined }, { root: [] }, { root: { ...root, seq: 1.5 } },
-    { root_sha256: null }, { ledger_text: undefined }, { ledger_text: {} },
+    { root_sha256: null },
   ]
   for (const change of incompatible) {
     const receipt = valid() as Extract<HistoryRun, { kind: 'ok' }>
     await assert.rejects(run({ ...receipt, response: { ...receipt.response, ...change } }, { [`s:${id}`]: {} }),
       { message: 'v3 history read receipt is incompatible' }, 'damaged history must never fall back to legacy')
+    assert.deepEqual(calls, [`read:store:${id}`])
+  }
+  for (const body of [undefined, {}]) {
+    const receipt = valid() as Extract<HistoryRun, { kind: 'ok' }>
+    await assert.rejects(run({ ...receipt, body }, { [`s:${id}`]: {} }),
+      { message: 'v3 history read receipt is incompatible' }, 'an invalid body must never fall back to legacy')
     assert.deepEqual(calls, [`read:store:${id}`])
   }
   await assert.rejects(run(valid('{')), error => error instanceof Error && error.message === 'v3 history damaged: saved ledger is not JSON' && error.cause instanceof SyntaxError)

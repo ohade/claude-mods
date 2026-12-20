@@ -8,17 +8,15 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import select
 import stat
-import subprocess
 import sys
 import unittest
 import uuid
 
 if __package__:
-    from .test_history import HISTORY, HistoryFixture, checksum, compact
+    from .test_history import HISTORY, HistoryFixture, checksum
 else:
-    from test_history import HISTORY, HistoryFixture, checksum, compact
+    from test_history import HISTORY, HistoryFixture, checksum
 
 
 RUNNER = Path(__file__).resolve().with_name("history_f123_runner.py")
@@ -65,9 +63,8 @@ class HistoryF123Tests(HistoryFixture):
 
     def invoke_injected(self, request, trace_name, *options):
         trace = self.config / trace_name
-        completed = subprocess.run(
-            self.runner_command(request, trace, *options), input=compact(request),
-            capture_output=True, env=self.environment, cwd=self.scratch, timeout=20)
+        child = self.spawn_history(self.runner_command(request, trace, *options), request)
+        completed = child.finish(timeout=20)
         events = self.trace_events(trace)
         response = self.parse_response(completed, request, trace_name)
         return completed, response, events
@@ -92,9 +89,8 @@ class HistoryF123Tests(HistoryFixture):
         try:
             command = self.runner_command(request, trace, "--pause-at", target,
                                           "--ready", str(ready), "--go", str(go))
-            child = self.spawn(command, data=compact(request))
-            readable, _, _ = select.select([ready_descriptor], [], [], 10)
-            self.assertTrue(readable, "F1 setup: pause receipt must arrive before injection")
+            child = self.spawn_history(command, request)
+            self.assertTrue(child.wait_ready(ready_descriptor, 10), "F1 setup: pause receipt must arrive before injection")
             receipt = json.loads(os.read(ready_descriptor, 4096))
             self.assertEqual(receipt, {"event": "paused", "at": target,
                                       "object_path": str(self.object_path(request))},
@@ -121,6 +117,9 @@ class HistoryF123Tests(HistoryFixture):
         outside.chmod(0o644)
         self.assertFalse(object_path.exists(), "F1 setup: checksum object starts absent")
         with self.paused_publication(request, target) as (child, resume, trace):
+            if target == "after-native-publish":
+                self.assertEqual(object_path.read_bytes(), ledger, "F1 setup: native publication landed")
+                object_path.unlink()
             os.link(outside, object_path)
             linked = object_path.stat()
             self.assertEqual((linked.st_dev, linked.st_ino, linked.st_nlink,
@@ -131,9 +130,6 @@ class HistoryF123Tests(HistoryFixture):
             completed = child.finish()
         events = self.trace_events(trace)
         self.assertIn({"event": "paused", "at": target, "object_path": str(object_path)}, events)
-        if target == "before-link":
-            self.assertIn({"event": "collision-file-exists", "object_path": str(object_path)},
-                          events, "F1 setup: no-clobber link must hit its FileExistsError branch")
         response = self.parse_response(completed, request, "F1 " + target)
         observed = (completed.returncode, response.get("ok"), response.get("phase"),
                     outside.read_bytes(), stat.S_IMODE(outside.stat().st_mode),
@@ -145,8 +141,8 @@ class HistoryF123Tests(HistoryFixture):
     def test_f1_late_hardlink_before_publish_refuses_without_outside_change(self):
         self.assert_late_hardlink_refused("before-object-publish")
 
-    def test_f1_late_hardlink_at_link_collision_refuses_without_outside_change(self):
-        self.assert_late_hardlink_refused("before-link")
+    def test_f1_late_hardlink_before_root_commit_refuses_without_outside_change(self):
+        self.assert_late_hardlink_refused("after-native-publish")
 
     def test_f2_truly_absent_root_positive_control(self):
         store = self.prepare("F2 absent positive control", lease=False)
@@ -179,40 +175,38 @@ class HistoryF123Tests(HistoryFixture):
         object_path = self.object_path(request)
         self.assertFalse(object_path.exists(), "F3 setup: target object starts absent")
         completed, response, events = self.invoke_injected(
-            request, "f3-first-trace.jsonl", "--fail-objects-dir-fsync")
-        self.assertIn({"event": "objects-dir-fsync-failed", "object_path": str(object_path)},
-                      events, "F3 setup: first publication must reach the object-directory fault")
+            request, "f3-first-trace.jsonl", "--fail-root-file-fsync")
+        self.assertIn({"event": "root-file-fsync-failed", "root_path": str(self.root_path(store))},
+                      events, "F3 setup: publication must reach the root file fault")
         self.assert_refusal(completed, response, "F3 first failed publication",
-                            "F3 injected objects directory fsync failure")
+                            "F3 injected root file fsync failure")
         self.assertEqual(object_path.read_bytes(), request["ledger_text"].encode("utf-8"),
                          "F3 setup: publication left the correct object present")
         self.assertFalse(self.root_path(store).exists(), "F3 first barrier failure leaves no root")
         self.assertNotIn("root-rename", [event["event"] for event in events])
         return store, request, events[0]["pid"]
 
-    def test_f3_retry_reuse_syncs_object_file_and_directory_before_root_rename(self):
+    def test_f3_retry_reuse_verifies_body_and_syncs_root_before_commit(self):
         store, request, first_pid = self.prepare_failed_publication()
         completed, response, events = self.invoke_injected(request, "f3-retry-trace.jsonl")
         self.assertNotEqual(events[0]["pid"], first_pid, "F3 retry must run in a fresh helper process")
         self.assert_ok(completed, response, "F3 successful retry")
         self.assertTrue(self.root_path(store).is_file(), "F3 successful retry commits its root")
         names = [event["event"] for event in events]
-        self.assertIn("root-rename", names, "F3 trace must observe the real root rename")
-        before_rename = names[:names.index("root-rename")]
-        self.assertTrue("object-file-fsync" in before_rename and "objects-dir-fsync" in before_rename,
-                        "F3 retry reuse must complete object file and objects directory fsync before root rename; "
-                        + repr(names))
+        self.assertLess(names.index("native-object-verified"), names.index("root-file-fsync"))
+        self.assertLess(names.index("root-file-fsync"), names.index("root-rename"))
+        self.assertLess(names.index("root-rename"), names.index("roots-dir-fsync"))
 
-    def test_f3_retry_reuse_refuses_when_object_directory_barrier_fails_again(self):
+    def test_f3_retry_reuse_refuses_when_root_file_barrier_fails_again(self):
         store, request, first_pid = self.prepare_failed_publication()
         completed, response, events = self.invoke_injected(
-            request, "f3-retry-trace.jsonl", "--fail-objects-dir-fsync")
+            request, "f3-retry-trace.jsonl", "--fail-root-file-fsync")
         self.assertNotEqual(events[0]["pid"], first_pid, "F3 retry must run in a fresh helper process")
         names = [event["event"] for event in events]
-        self.assertIn("objects-dir-fsync-failed", names,
-                      "F3 retry reuse must reach the targeted objects directory fsync fault before root commit")
+        self.assertIn("root-file-fsync-failed", names,
+                      "F3 retry reuse must reach the targeted root file fsync fault before root commit")
         self.assert_refusal(completed, response, "F3 retry barrier failure",
-                            "F3 injected objects directory fsync failure")
+                            "F3 injected root file fsync failure")
         self.assertFalse(self.root_path(store).exists(), "F3 retry barrier failure leaves no root")
         self.assertNotIn("root-rename", names, "F3 failed retry barrier prevents root rename")
 

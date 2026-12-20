@@ -12,7 +12,7 @@ import stat
 import sys
 
 
-PAUSE_TARGETS = ("before-acquire", "after-acquire", "before-link", "before-rename")
+PAUSE_TARGETS = ("before-acquire", "after-acquire", "before-native", "before-rename")
 FAIL_TARGETS = (
     "before-publish", "before-rename", "after-rename-fsync", "suppress-emit",
 )
@@ -71,16 +71,17 @@ def patch_acquisition(module, arguments):
 
 
 def patch_publication(module, arguments):
-    if arguments.pause_at != "before-link" and arguments.fail_at != "before-publish":
+    if arguments.pause_at != "before-native" and arguments.fail_at != "before-publish":
         return
-    original_publish = module.blob_fs.publish
+    original_transfer = module.transfer_native
 
-    def publish(*args, **kwargs):
+    def transfer(*args, **kwargs):
         if arguments.fail_at == "before-publish":
             raise OSError(errno.EIO, "injected")
-        return original_publish(*args, **kwargs, before_link=lambda: pause(arguments))
+        pause(arguments)
+        return original_transfer(*args, **kwargs)
 
-    module.blob_fs.publish = publish
+    module.transfer_native = transfer
 
 
 def patch_commit(arguments):
@@ -119,7 +120,8 @@ def main():
     patch_publication(module, arguments)
     patch_commit(arguments)
     if arguments.fail_at == "suppress-emit":
-        module.emit = lambda response: None
+        emit = module.emit
+        module.emit = lambda response: emit(response) if response.get("phase") == "native" else None
     return module.main([arguments.op])
 
 

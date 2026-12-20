@@ -1,4 +1,4 @@
-export type HistoryRun = { kind: 'ok'; response: Record<string, unknown> } | { kind: 'refused'; reason: string } | { kind: 'pending'; cause: string }
+export type HistoryRun = { kind: 'ok'; response: Record<string, unknown>; body?: unknown } | { kind: 'refused'; reason: string } | { kind: 'pending'; cause: string }
 export type HistoryOp = 'bind' | 'read' | 'save' | 'resolve' | 'collect'
 
 type HistoryProcessResult = { stdout: string; exitCode: number | null; isStdoutTruncated?: boolean; isStderrTruncated?: boolean }

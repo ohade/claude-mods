@@ -24,8 +24,10 @@ import { readBlob } from './blob-store'
 import type { BlobFs } from './blob-store'
 import { SAVED_INDEX, commitSave, nextIndex, patchCompacted, rollbackSave, savedIndex } from './save-journal'
 import type { SaveJournal, SavedIndex, SavedReads } from './save-journal'
-import { classifyHistoryReceipt } from './history-receipts'
+import { classifyHistoryReceipt, isPlainObject } from './history-receipts'
 import type { HistoryRun, HistoryOp } from './history-receipts'
+import { HISTORY_LEDGER_LIMIT, historyObject, nativeBind, nativeHistoryBody } from './history-native'
+import type { HistoryNativeFiles, HistoryObject } from './history-native'
 import { STORE_BUDGET, TRACK_QUESTION, SESSION_ID, ANSWER, CLASSIFIER_KEY, EMPTY_LEDGER, IDLE, reason, persistence, savedRevisions, saveRecoveries, writer, gateWrites, ringOwner, noteEvent, gateCache, configDir, sha256Hex, OwnerChanged, ownership, assertOwner, updateLedger } from './track-state'
 import type { LockStream, OwnerToken } from './track-state'
 import { closeLock, guardStates, acquireLock, writeContext, assertWriteOpen, transactionOperation, finishWrite, ensureWriter, LeaseHeldElsewhere } from './writer-lock'
@@ -693,9 +695,9 @@ export async function applyRestored($: EngineInterface, context: WriteContext, i
       await publishGate($)
 }
 
-// TRACK-39 V3: opt-in history roots under TRACK_HISTORY_V3=1. history.py is the
-// only writer under state/track/v3 and takes the store flock itself, so no
-// history call runs while this module holds a write grant.
+// TRACK-39 V3: history.py takes the store flock and commits roots. Track reads
+// and publishes ledger objects while that helper holds the flock. History
+// calls start only after this module has closed any separate write grant.
 export type HistoryExpect = { absent: true } | { seq: number; root_sha256: string }
 export const HISTORY_REQUEST_LIMIT = 3 * 1024 * 1024
 export const historyPending = atom({ plugin: 'track', key: 'historyPending' } as const, null as PluginState['track']['historyPending'])
@@ -728,14 +730,103 @@ export class HistoryOutcomePending extends Error {}
 
 // Only an exit-1 precommit refusal for this exact request is a known failure;
 // any other incomplete or unparseable answer leaves the outcome pending.
-export async function runHistory($: EngineInterface, op: HistoryOp, request: Record<string, unknown>): Promise<HistoryRun> {
+export async function runHistory($: EngineInterface, op: HistoryOp, request: Record<string, unknown>,
+  save?: { reference: HistoryObject; text: string }): Promise<HistoryRun> {
   const config = await configDir($)
   if (!config?.startsWith('/')) return { kind: 'refused', reason: 'history configuration unavailable' }
-  let result: Awaited<ReturnType<EngineInterface['process']['run']>>
+  const argv = ['python3', `${$.plugin.root}/hooks/history.py`, op]
+  const input = JSON.stringify(request)
+  const env = { CLAUDE_CONFIG_DIR: config }
   try {
-    result = await $.process.run(['python3', `${$.plugin.root}/hooks/history.py`, op], { stdin: JSON.stringify(request), timeoutMs: 8000, env: { CLAUDE_CONFIG_DIR: config } })
+    if (op === 'collect') {
+      return classifyHistoryReceipt(op, request, await $.process.run(argv, { stdin: input, timeoutMs: 8000, env }))
+    }
+    return await runNativeHistory($, config, argv, input, env, op, request, save)
   } catch (error) { return { kind: 'pending', cause: `history ${op} did not answer: ${reason(error)}` } }
-  return classifyHistoryReceipt(op, request, result)
+}
+
+async function runNativeHistory($: EngineInterface, config: string, argv: string[], input: string, env: Record<string, string>,
+  op: Exclude<HistoryOp, 'collect'>, request: Record<string, unknown>, save?: { reference: HistoryObject; text: string }): Promise<HistoryRun> {
+  const stream = $.process.spawn({ argv, input, env })
+  void stream.result.catch(() => undefined)
+  const files: HistoryNativeFiles = {
+    readBytes: async (path, length, offset) => {
+      const answer = await $.fs.read(path, { as: 'bytes', offset, length })
+      return Uint8Array.from(atob(answer.base64), byte => byte.charCodeAt(0))
+    },
+    write: (path, text) => $.fs.write(path, text),
+    rename: (from, to) => $.fs.rename(from, to),
+    remove: path => $.fs.remove(path),
+    isMissing: isMissingFile,
+  }
+  let deadline: ReturnType<EngineInterface['clock']['after']> | undefined
+  let cancelled = false
+  const consume = async (): Promise<HistoryRun> => {
+    let stdout = ''
+    let transferred = false
+    let transferFailure: string | undefined
+    let body: string | null = null
+    const received = { stdout: 0, stderr: 0 }
+    for (;;) {
+      const chunk = await stream.next()
+      if (chunk.done) {
+        const result = classifyHistoryReceipt(op, request, { stdout, exitCode: chunk.value.signal === null ? chunk.value.code : null })
+        if (result.kind === 'refused' && transferFailure !== undefined) return { kind: 'refused', reason: transferFailure }
+        if (result.kind !== 'ok') return result
+        const hasBody = op === 'read' && isPlainObject(result.response.root) && result.response.root.object !== null
+        if (transferFailure !== undefined || ((op === 'bind' || op === 'save' || hasBody) && !transferred)) {
+          return { kind: 'pending', cause: 'history receipt omitted the native transaction' }
+        }
+        return { ...result, body }
+      }
+      received[chunk.value.stream] += new TextEncoder().encode(chunk.value.text).length
+      if (received[chunk.value.stream] > 4 * 1024 * 1024) return {
+        kind: 'pending', cause: 'history ' + op + (chunk.value.stream === 'stderr' ? ' stderr was truncated' : ' receipt was truncated'),
+      }
+      if (chunk.value.stream !== 'stdout') continue
+      stdout += chunk.value.text
+      const end = stdout.indexOf('\n')
+      if (end < 0 || transferred) continue
+      const grant: unknown = JSON.parse(stdout.slice(0, end))
+      if (!isPlainObject(grant) || grant.phase !== 'native') continue
+      if (grant.protocol !== 3 || grant.op !== op || grant.request_id !== request.request_id
+          || typeof grant.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(grant.nonce)) throw new Error('invalid native history receipt')
+      stdout = stdout.slice(end + 1)
+      transferred = true
+      let answer: { ok: boolean; matches?: string[] }
+      try {
+        if (op === 'bind') answer = { ok: true, matches: await nativeBind(files, config, grant.candidates, request.nonce) }
+        else {
+          body = await nativeHistoryBody(files, config, request.store, grant, save)
+          answer = { ok: true }
+        }
+      } catch (error) {
+        transferFailure = `history ${op} native file operation failed: ${reason(error)}`
+        answer = { ok: false }
+      }
+      if (cancelled) throw new Error('history transfer expired')
+      // A short metadata-only helper records status inside the verified lock
+      // folder. It takes no flock because the first helper still holds it.
+      const completion = { v: 3, op: 'complete', nonce: grant.nonce, answer }
+      const acknowledged = await $.process.run([argv[0]!, argv[1]!, 'complete'],
+        { stdin: JSON.stringify(completion), env, timeoutMs: 2000 })
+      if (acknowledged.exitCode !== 0 || acknowledged.isStdoutTruncated === true || acknowledged.isStderrTruncated === true) {
+        throw new Error('native history completion did not answer')
+      }
+    }
+  }
+  try {
+    const expired = new Promise<never>((_, reject) => {
+      deadline = $.clock.after(8000, () => reject(new Error('history receipt timed out')))
+    })
+    return await Promise.race([consume(), expired])
+  } finally {
+    cancelled = true
+    deadline?.cancel()
+    // A lost receipt remains pending. Do not wait behind a stuck next() to
+    // cancel the child, which otherwise keeps the flock until its deadline.
+    void closeLock(stream).catch(() => undefined)
+  }
 }
 
 // The nonce is written under its own grant and is the only engine-store value
@@ -854,11 +945,16 @@ export async function commitHistorySave($: EngineInterface, store: string, id: s
   const checkpoint = await describeCheckpoint(current, id, root?.checkpoint ?? undefined)
   const generation = root?.generation ?? crypto.randomUUID()
   const expect: HistoryExpect = root === undefined ? { absent: true } : { seq: root.seq, root_sha256: view.rootHash! }
-  const request = { v: 3, op: 'save', store, session_id: id, module_token: writer.token, request_id: crypto.randomUUID(), expect,
-    generation, checkpoint, savedAt: Date.now(), ledger_text: JSON.stringify(current) }
-  if (new TextEncoder().encode(JSON.stringify(request)).length > HISTORY_REQUEST_LIMIT) throw new Error('history save request too large; rows were kept')
+  const text = JSON.stringify(current)
+  const metadata = { v: 3, op: 'save', store, session_id: id, module_token: writer.token, request_id: crypto.randomUUID(), expect,
+    generation, checkpoint, savedAt: Date.now() }
+  if (utf8Bytes({ ...metadata, ledger_text: text }) > HISTORY_REQUEST_LIMIT) throw new Error('history save request too large; rows were kept')
+  const bytes = new TextEncoder().encode(text)
+  if (bytes.length > HISTORY_LEDGER_LIMIT) throw new Error('ledger too large; rows were kept')
+  const reference = await historyObject(bytes)
+  const request = { ...metadata, object: reference }
   await update($, historyPending, () => ({ session_id: id, request_id: request.request_id, expect }))
-  const saved = await runHistory($, 'save', request)
+  const saved = await runHistory($, 'save', request, { reference, text })
   if (saved.kind === 'pending') throw new HistoryOutcomePending(`${SAVE_PENDING}${saved.cause}`)
   await update($, historyPending, () => null)
   if (saved.kind === 'refused') throw new Error(saved.reason)

@@ -5,8 +5,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { ProcessRunResult } from 'claude-code'
 import type { Ledger } from '../types'
-import { EMPTY, atomStore, blobPool, logs, pluginStore } from './kit'
+import { EMPTY, atomStore, blobPool, logs, pluginStore, settleUntil } from './kit'
 import type { Engine, On } from './kit'
+import { historyTestTransport } from './helpers/history-test-transport'
 
 const CONFIG = '/fixture/config'
 const SESSION = '39393939-2222-4000-8000-000000000001'
@@ -37,9 +38,8 @@ const fixture = (on: On, options: Options = {}) => {
   const lines = logs(on)
   const model = { seq: 0, text: '', generation: '', checkpoint: undefined as unknown }
   const calls: Array<{ op: string; request: Record<string, unknown>; openGrants: string[] }> = []
-  on('process.run', { argv: /\/hooks\/history\.py$/ }, async (_, event) => {
-    const op = event.argv[2]!
-    const request = JSON.parse(event.init!.stdin!) as Record<string, unknown>
+  historyTestTransport(on, CONFIG, async ({ argv, request }) => {
+    const op = String(argv[2])
     const open = new Set<string>()
     for (const entry of store.locks.timeline) {
       if (entry.startsWith('grant:')) open.add(entry.slice(6))
@@ -47,22 +47,22 @@ const fixture = (on: On, options: Options = {}) => {
     }
     store.locks.timeline.push(`run:history:${op}`)
     calls.push({ op, request, openGrants: [...open] })
-    if (op === 'bind') return { value: reply({ ok: true, protocol: 3, op, store: KEY }) }
-    if (op === 'read') return { value: reply(model.seq === 0 ? { ok: true, protocol: 3, op, state: 'absent' }
-      : { ok: true, protocol: 3, op, state: 'valid', root: { seq: model.seq, generation: model.generation, checkpoint: model.checkpoint, savedAt: 1 }, root_sha256: 'a'.repeat(64), ledger_text: model.text }) }
+    if (op === 'bind') return reply({ ok: true, protocol: 3, op, store: KEY })
+    if (op === 'read') return reply(model.seq === 0 ? { ok: true, protocol: 3, op, state: 'absent' }
+      : { ok: true, protocol: 3, op, state: 'valid', root: { seq: model.seq, generation: model.generation, checkpoint: model.checkpoint, savedAt: 1 }, root_sha256: 'a'.repeat(64), ledger_text: model.text })
     if (op === 'save') {
       model.seq += 1
       model.text = String(request.ledger_text)
       model.generation = String(request.generation)
       model.checkpoint = request.checkpoint
-      return { value: reply({ ok: true, protocol: 3, op, request_id: request.request_id, seq: model.seq, root_sha256: 'a'.repeat(64) }) }
+      return reply({ ok: true, protocol: 3, op, request_id: request.request_id, seq: model.seq, root_sha256: 'a'.repeat(64) })
     }
     if (op === 'collect') {
       const answer = options.collect?.(request) ?? emptyCollect(request)
       if (answer === 'throw') throw new Error('fixture collect receipt lost')
-      return { value: answer }
+      return answer
     }
-    return { value: reply({ ok: false, protocol: 3, op, phase: 'precommit', reason: 'fixture op unsupported' }, 1) }
+    return reply({ ok: false, protocol: 3, op, phase: 'precommit', reason: 'fixture op unsupported' }, 1)
   })
   return { clock, ledger, durability, store, lines, calls }
 }
@@ -71,7 +71,7 @@ type Fixture = ReturnType<typeof fixture>
 const drive = async <T,>(f: Fixture, call: Promise<T>): Promise<T> => {
   let finished = false
   void call.then(() => { finished = true }, () => { finished = true })
-  await f.clock.settle()
+  await settleUntil(f.clock, () => finished)
   if (!finished) await f.clock.advance(DRIVE_MS)
   return call
 }

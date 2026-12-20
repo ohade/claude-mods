@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""FIXTURE-only pause at the unchanged publisher's publication call seam.
-
-Only this process's loaded blob_fs.publish function is wrapped. The product,
-publisher source and frozen pause runner remain byte-identical.
-"""
+"""FIXTURE-only pause between native publication and root validation."""
 import argparse
 import importlib.util
 import os
@@ -21,7 +17,7 @@ def pause_before_open(ready_path, go_path):
                 raise RuntimeError("safety runner requires owned fixture FIFOs")
             descriptors.append(os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW))
         ready, go = descriptors
-        message = b"paused before-object-publish\n"
+        message = b"paused before-root-validation\n"
         if os.write(ready, message) != len(message):
             raise RuntimeError("safety runner could not send the pause receipt")
         readable, _, _ = select.select([go], [], [], 10)
@@ -44,13 +40,14 @@ def main():
     module = importlib.util.module_from_spec(specification)
     sys.modules[specification.name] = module
     specification.loader.exec_module(module)
-    original_publish = module.blob_fs.publish
+    original_transfer = getattr(module, "transfer_native")
 
-    def publish_after_pause(*args, **kwargs):
+    def transfer_then_pause(*args, **kwargs):
+        result = original_transfer(*args, **kwargs)
         pause_before_open(arguments.ready, arguments.go)
-        return original_publish(*args, **kwargs)
+        return result
 
-    module.blob_fs.publish = publish_after_pause
+    setattr(module, "transfer_native", transfer_then_pause)
     return module.main(["save"])
 
 

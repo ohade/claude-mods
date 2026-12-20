@@ -5,8 +5,9 @@
 // FIXTURE: history.py, stop-gate.py and git are stand-ins answering receipts only; the ring is read through diagnose.
 import { expect, mock, test } from 'claude-code/testing'
 import type { Ledger } from '../types'
-import { EMPTY, SESSION, atomStore, blobPool, pluginStore } from './kit'
+import { EMPTY, SESSION, atomStore, blobPool, pluginStore, settleUntil } from './kit'
 import type { Engine, On } from './kit'
+import { historyTestTransport } from './helpers/history-test-transport'
 
 const DIAGNOSE = 'mcp__track__diagnose'
 const CONFIG = '/fixture/config'
@@ -44,33 +45,32 @@ const history = (on: On) => {
   const committed = new Set<string>()
   const saves: string[] = []
   on('process.run', { argv: /^git$/ }, () => gitHead())
-  on('process.run', { argv: /\/hooks\/history\.py$/ }, async (_, event) => {
-    const op = String(event.argv[2])
-    const request = JSON.parse(event.init!.stdin!) as Record<string, unknown>
-    if (op === 'bind') return { value: reply({ ok: true, protocol: 3, op, store: KEY }) }
+  historyTestTransport(on, CONFIG, async ({ argv, request }) => {
+    const op = String(argv[2])
+    if (op === 'bind') return reply({ ok: true, protocol: 3, op, store: KEY })
     if (op === 'read') {
       const root = roots.get(String(request.session_id))
-      return { value: reply(root === undefined ? { ok: true, protocol: 3, op, state: 'absent' }
-        : { ok: true, protocol: 3, op, state: 'valid', root: { seq: root.seq, generation: root.generation, checkpoint: root.checkpoint, savedAt: root.savedAt }, root_sha256: root.hash, ledger_text: root.text }) }
+      return reply(root === undefined ? { ok: true, protocol: 3, op, state: 'absent' }
+        : { ok: true, protocol: 3, op, state: 'valid', root: { seq: root.seq, generation: root.generation, checkpoint: root.checkpoint, savedAt: root.savedAt }, root_sha256: root.hash, ledger_text: root.text })
     }
     if (op === 'save') {
       saves.push(mode.save)
       if (mode.save === 'lost') throw new Error('fixture history receipt lost before commit')
-      if (mode.save === 'refused') return { value: reply({ ok: false, protocol: 3, op, request_id: request.request_id, phase: 'precommit', reason: 'fixture save refused' }, 1) }
+      if (mode.save === 'refused') return reply({ ok: false, protocol: 3, op, request_id: request.request_id, phase: 'precommit', reason: 'fixture save refused' }, 1)
       const session = String(request.session_id)
       const seq = (roots.get(session)?.seq ?? 0) + 1
       const text = String(request.ledger_text)
       const root = { seq, generation: String(request.generation), checkpoint: request.checkpoint, savedAt: Number(request.savedAt), text, hash: await digest(`${seq}:${text}`) }
       roots.set(session, root)
       committed.add(String(request.request_id))
-      return { value: reply({ ok: true, protocol: 3, op, request_id: request.request_id, seq, root_sha256: root.hash }) }
+      return reply({ ok: true, protocol: 3, op, request_id: request.request_id, seq, root_sha256: root.hash })
     }
     if (op === 'resolve') {
-      return { value: committed.has(String(request.request_id))
+      return committed.has(String(request.request_id))
         ? reply({ ok: true, protocol: 3, op, request_id: request.request_id, outcome: 'committed', seq: roots.get(String(request.session_id))!.seq, root_sha256: roots.get(String(request.session_id))!.hash })
-        : reply({ ok: false, protocol: 3, op, request_id: request.request_id, phase: 'postcommit', reason: 'fixture outcome unknown' }, 1) }
+        : reply({ ok: false, protocol: 3, op, request_id: request.request_id, phase: 'postcommit', reason: 'fixture outcome unknown' }, 1)
     }
-    return { value: reply({ ok: false, protocol: 3, op, phase: 'precommit', reason: 'fixture op unsupported' }, 1) }
+    return reply({ ok: false, protocol: 3, op, phase: 'precommit', reason: 'fixture op unsupported' }, 1)
   })
   return { clock, durability, mode, saves }
 }
@@ -78,7 +78,7 @@ const history = (on: On) => {
 const drive = async <T,>(clock: { settle: () => Promise<void>; advance: (ms: number) => Promise<void> }, call: Promise<T>): Promise<T> => {
   let finished = false
   void call.then(() => { finished = true }, () => { finished = true })
-  await clock.settle()
+  await settleUntil(clock, () => finished)
   if (!finished) await clock.advance(DRIVE_MS)
   return call
 }

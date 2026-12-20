@@ -15,16 +15,16 @@ export type HistoryReads = { read: (store: string, id: string) => Promise<Histor
 export const readHistoryView = async (reads: HistoryReads, store: string, id: string): Promise<HistoryView | 'legacy'> => {
   const readRun = await reads.read(store, id)
   if (readRun.kind !== 'ok') throw new Error(readRun.kind === 'refused' ? readRun.reason : `v3 history read failed: ${readRun.cause}`)
-  const { response } = readRun
+  const { response, body } = readRun
   if (response.state === 'absent') {
     return await reads.legacy(`s:${id}`) !== undefined || await reads.legacy(`h:${id}`) !== undefined ? 'legacy' : {}
   }
   const root = response.root as HistoryRoot | undefined
   if (response.state !== 'valid' || !isPlainObject(root) || !Number.isSafeInteger(root.seq) || typeof response.root_sha256 !== 'string' ||
-      (response.ledger_text !== null && typeof response.ledger_text !== 'string')) throw new Error('v3 history read receipt is incompatible')
-  if (response.ledger_text === null) return { root, rootHash: response.root_sha256 }
+      (body !== null && typeof body !== 'string')) throw new Error('v3 history read receipt is incompatible')
+  if (body === null) return { root, rootHash: response.root_sha256 }
   let parsed: unknown
-  try { parsed = JSON.parse(response.ledger_text) }
+  try { parsed = JSON.parse(body) }
   catch (error) { throw new Error('v3 history damaged: saved ledger is not JSON', { cause: error }) }
   const durable = savedLedger({ v: 1, ledger: parsed }, id)
   if (durable === undefined) throw new Error('v3 history damaged: saved ledger is incompatible')

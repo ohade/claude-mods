@@ -7,8 +7,9 @@ import type { ProcessRunResult } from 'claude-code'
 import type { Baseline, Checkpoint, Ledger, Step } from '../types'
 import { checksumOf, describeCheckpoint } from '../hooks/checkpoint'
 import { identifyLedger } from '../hooks/reconcile'
-import { EMPTY, TX_REQUEST, atomStore, blobPool, logs, pane, pluginStore, trackCommand, cell } from './kit'
+import { EMPTY, TX_REQUEST, atomStore, blobPool, logs, pane, pluginStore, settleUntil, trackCommand, cell } from './kit'
 import type { Engine, LockAck, On, WriterLockOptions } from './kit'
+import { historyTestTransport } from './helpers/history-test-transport'
 
 const CONFIG = '/fixture/config'
 const SESSION = '39393939-0000-4000-8000-000000000001'
@@ -269,12 +270,14 @@ const fixture = (on: On, options: FixtureOptions = {}) => {
   } })
   const pool = blobPool(on, { configDir: CONFIG })
   const files = new Map<string, string>()
-  on('fs.write', (_, event) => {
+  on('fs.write', (_, event, next) => {
+    if (event.path.includes('/state/track/v3/') || event.path.includes('/locks/.history-')) return next(event)
     store.locks.timeline.push(`write:${event.path}`)
     files.set(event.path, String(event.text))
     return { value: undefined }
   })
-  on('fs.read', (_, event) => {
+  on('fs.read', (_, event, next) => {
+    if (event.path.includes('/state/track/v3/') || event.path.includes('/store/')) return next(event)
     store.locks.timeline.push(`read:${event.path}`)
     const text = files.get(event.path)
     return text === undefined ? { deny: `ENOENT: no such file: ${event.path}` } : { value: text }
@@ -290,35 +293,27 @@ const fixture = (on: On, options: FixtureOptions = {}) => {
   const receipts: ModelReceipt[] = []
   // Ordinals count client process calls for each operation, excluding direct model seed/read calls.
   const ordinals: Record<Operation, number> = { bind: 0, read: 0, save: 0, resolve: 0, collect: 0 }
-  on('process.run', { argv: /\/hooks\/history\.py$/ }, async ($, event) => {
-    const op = event.argv[2] as Operation
+  const native = historyTestTransport(on, CONFIG, async ({ argv, request, wire, env }) => {
+    const op = argv[2] as Operation
     store.locks.timeline.push(`run:history:${op}`)
     // The product runs from its own plugin root, which differs from this test plugin's root.
     const clientRoot = product.root ?? ''
     expect(clientRoot.startsWith('/'), 'FIXTURE product root was captured from a lock spawn before history').toBe(true)
-    expect(event.argv, 'FIXTURE history argv').toEqual(['python3', `${clientRoot}/hooks/history.py`, op])
+    expect(argv, 'FIXTURE history argv').toEqual(['python3', `${clientRoot}/hooks/history.py`, op])
     expect(['bind', 'read', 'save', 'resolve', 'collect'].includes(op), 'FIXTURE supported history operation').toBe(true)
-    expect(typeof event.init?.stdin, 'FIXTURE string stdin').toBe('string')
-    expect(event.init?.env, 'FIXTURE isolated config environment').toEqual({ CLAUDE_CONFIG_DIR: CONFIG })
-    expect(event.init?.timeoutMs, 'FIXTURE history timeout').toBe(8000)
-    const stdin = event.init!.stdin!
-    // Raw size is checked by historyModel before parsing. Recording also preserves malformed input.
-    let request: Record<string, unknown> = {}
-    if (byteLength(stdin) <= RAW_LIMIT) {
-      try { const parsed: unknown = JSON.parse(stdin); if (objectValue(parsed)) request = parsed } catch { /* The model returns the malformed-JSON refusal. */ }
-    }
+    expect(env, 'FIXTURE isolated config environment').toEqual({ CLAUDE_CONFIG_DIR: CONFIG })
     if (op === 'collect') expect(validCollect(request), 'FIXTURE collect request shape').toBe(true)
     const ordinal = ++ordinals[op]
-    calls.push({ op, ordinal, argv: [...event.argv], stdin, request: copy(request), pluginRoot: clientRoot })
+    calls.push({ op, ordinal, argv: [...argv], stdin: JSON.stringify(wire), request: copy(wire), pluginRoot: clientRoot })
     if (op === 'bind' && options.dropBindNonce === true) store.held.delete('v3:bind')
     model.state = { ...model.state, bindValue: copy(store.held.get('v3:bind') ?? null) }
     const rejected = options.reject?.(op, ordinal) === true
     if (rejected && !(op === 'save' && options.commitRejectedSave === true)) throw new Error('fixture history receipt lost before commit')
-    const transition = await historyModel(model.state, op, stdin, store.locks.timeline)
+    const transition = await historyModel(model.state, op, JSON.stringify(request), store.locks.timeline)
     model.state = transition.state
     receipts.push({ op, request: copy(request), response: JSON.parse(transition.result.stdout) as Record<string, unknown> })
     if (rejected) throw new Error('fixture history receipt lost after commit')
-    return { value: options.respond?.(op, request, ordinal) ?? transition.result }
+    return options.respond?.(op, request, ordinal) ?? transition.result
   })
   const damageHistory = () => {
     if (options.damage === undefined) throw new Error('fixture damage schedule is absent')
@@ -331,14 +326,14 @@ const fixture = (on: On, options: FixtureOptions = {}) => {
       model.state.objects.delete(root.object.checksum)
     }
   }
-  return { clock, session, ledger, durability, pending, store, pool, locks: store.locks, files, lines, model, calls, receipts, damageHistory }
+  return { clock, session, ledger, durability, pending, store, pool, locks: store.locks, files, native, lines, model, calls, receipts, damageHistory }
 }
 type Fixture = ReturnType<typeof fixture>
 
 const drive = async <T,>(fixtureState: Fixture, call: Promise<T>): Promise<T> => {
   let finished = false
   void call.then(() => { finished = true }, () => { finished = true })
-  await fixtureState.clock.settle()
+  await settleUntil(fixtureState.clock, () => finished)
   if (!finished) await fixtureState.clock.advance(DRIVE_MS)
   if (!finished) {
     fixtureState.locks.deadman()
@@ -434,10 +429,11 @@ test('TRACK-39 V3 P1a public calls commit two saves to one root outside all gran
   expect(historyOrderViolations(f.locks.timeline), 'P1a: every history run follows all prior grant closes').toEqual([])
   const save = f.calls.find(call => call.op === 'save')
   expect(save !== undefined, 'P1a: public save reached history.py').toBe(true)
-  expect(Object.keys(save?.request ?? {}).sort(), 'P1a: actual save uses builder key set').toEqual(Object.keys(clientSaveRequest({
-    store: KEY, session_id: SESSION, module_token: 'fixture', request_id: SEED_REQUEST, expect: { absent: true }, generation: GENERATION,
-    checkpoint: await describeCheckpoint(stepFixture(SESSION), SESSION), savedAt: 1, ledger_text: JSON.stringify(stepFixture(SESSION)),
-  })).sort())
+  expect(Object.keys(save?.request ?? {}).sort(), 'P1a: the helper receives the reference and metadata').toEqual(
+    ['checkpoint', 'expect', 'generation', 'module_token', 'object', 'op', 'request_id', 'savedAt', 'session_id', 'store', 'v'])
+  expect(save?.request.object, 'P1a: the save metadata names the verified body').toEqual(stored.root?.object)
+  const objectPath = `${CONFIG}/state/track/v3/${KEY}/objects/${stored.root?.object?.checksum}.json`
+  expect(f.native.files.get(objectPath), 'P1a: Track publishes the body through the file API').toEqual(JSON.stringify(stored.ledger))
   expect(checkpointReceipt(result), 'P1a: full public checkpoint matches the committed root').toEqual(stored.root?.checkpoint)
 })
 

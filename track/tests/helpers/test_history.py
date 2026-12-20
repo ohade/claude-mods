@@ -50,6 +50,15 @@ def checksum(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def metadata_request(request):
+    if "ledger_text" not in request:
+        return request
+    metadata = dict(request)
+    body = metadata.pop("ledger_text").encode("utf-8")
+    metadata["object"] = {"checksum": checksum(body), "bytes": len(body)}
+    return metadata
+
+
 class OwnedChild:
     """Own one subprocess, its receipt pipe, and its bounded teardown."""
 
@@ -114,6 +123,118 @@ class OwnedChild:
                     stream.close()
 
 
+class NativeHistoryChild(OwnedChild):
+    """Drive native I/O in the fixture process while the real child owns the flock."""
+
+    def __init__(self, command, environment, cwd, request, history, raw=None):
+        super().__init__(command, environment, cwd, compact(metadata_request(request)) if raw is None else raw)
+        stdout = self.process.stdout
+        if stdout is None:
+            self.stop()
+            raise AssertionError("history helper stdout pipe was not opened")
+        self.stdout = stdout
+        self.environment = environment
+        self.cwd = cwd
+        self.request = request
+        self.history = history
+        self.config = Path(environment["CLAUDE_CONFIG_DIR"]).resolve()
+        self.buffer = b""
+        self.final = b""
+        self.body = None
+        self.native_error = None
+        self.eof = False
+
+    def read_body(self, directory, reference):
+        target = directory / (reference["checksum"] + ".json")
+        data = target.read_bytes()
+        if len(data) != reference["bytes"] or checksum(data) != reference["checksum"]:
+            raise ValueError("object checksum or size differs")
+        body = data.decode("utf-8")
+        if not isinstance(json.loads(body), dict):
+            raise ValueError("ledger is not a JSON object")
+        return body
+
+    def transfer(self, grant):
+        request = self.request
+        op = request["op"]
+        if op == "bind":
+            matches = []
+            for store in grant["candidates"]:
+                kind, name = store.split("--")
+                candidate = json.loads((self.config / kind / "store" / (name + ".json")).read_bytes())
+                if candidate.get("v3:bind") == {"v": 1, "nonce": request["nonce"]}:
+                    matches.append(store)
+            return {"ok": True, "matches": matches}
+        directory = self.config / "state" / "track" / "v3" / request["store"] / "objects"
+        if grant["current"] is not None:
+            self.body = self.read_body(directory, grant["current"])
+        if op == "save":
+            text = request["ledger_text"]
+            if not isinstance(json.loads(text), dict):
+                raise ValueError("ledger is not a JSON object")
+            reference = metadata_request(request)["object"]
+            name = reference["checksum"] + ".json"
+            path = directory / name
+            if not path.exists():
+                temp = directory / ("." + reference["checksum"] + ".0." + grant["nonce"][:16] + ".tmp")
+                with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as writer:
+                    writer.write(text.encode("utf-8"))
+                os.replace(temp, path)
+            if self.read_body(directory, reference) != text:
+                raise ValueError("published body differs")
+        return {"ok": True}
+
+    def pump(self):
+        chunk = os.read(self.stdout.fileno(), 4096)
+        if not chunk:
+            self.eof = True
+            self.final += self.buffer
+            return
+        self.buffer += chunk
+        while b"\n" in self.buffer:
+            line, self.buffer = self.buffer.split(b"\n", 1)
+            frame = json.loads(line)
+            if frame.get("phase") != "native":
+                self.final += line + b"\n"
+                continue
+            if "ledger_text" in frame or frame["op"] != self.request["op"]:
+                raise AssertionError("fixture received an invalid native grant")
+            try:
+                answer = self.transfer(frame)
+            except (OSError, ValueError) as error:
+                self.native_error = str(error)
+                answer = {"ok": False}
+            complete = {"v": 3, "op": "complete", "nonce": frame["nonce"], "answer": answer}
+            completed = subprocess.run([sys.executable, str(self.history), "complete"], input=compact(complete),
+                                       capture_output=True, env=self.environment, cwd=self.cwd, timeout=4)
+            if completed.returncode != 0:
+                raise AssertionError("fixture completion failed: " + repr(completed.stdout))
+
+    def wait_ready(self, descriptor, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            readers = [descriptor] if self.eof else [descriptor, self.stdout]
+            ready, _, _ = select.select(readers, [], [], max(0, deadline - time.monotonic()))
+            if descriptor in ready:
+                return True
+            if self.stdout in ready:
+                self.pump()
+        return False
+
+    def finish(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not self.eof:
+            ready, _, _ = select.select([self.stdout], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                raise AssertionError("history helper did not finish")
+            self.pump()
+        completed = super().finish(timeout)
+        completed.stdout = self.final
+        completed.native_error = self.native_error
+        completed.native_body = self.body
+        return completed
+
+
 class HistoryFixture(unittest.TestCase):
     """Own isolated config files, children and history wire assertions."""
 
@@ -148,6 +269,12 @@ class HistoryFixture(unittest.TestCase):
         self.children.append(child)
         return child
 
+    def spawn_history(self, command, request, *, history=HISTORY, environment=None, raw=None):
+        child = NativeHistoryChild(command, self.environment if environment is None else environment,
+                                   self.scratch, request, history, raw=raw)
+        self.children.append(child)
+        return child
+
     def engine_file(self, kind="plugins", *, config=None, filename=INLINE_FILE, nonce=None):
         anchor = self.config if config is None else config
         parent = anchor / kind
@@ -179,6 +306,9 @@ class HistoryFixture(unittest.TestCase):
                 not preparse_oversize or "request_id" in response):
             self.assertEqual(response.get("request_id"), request["request_id"],
                              f"{row}: echoed request_id")
+        self.assertNotIn("ledger_text", response, f"{row}: helper returned metadata only")
+        if request["op"] == "read" and response.get("state") == "valid":
+            response["ledger_text"] = completed.native_body
         return response
 
     def invoke(self, request, row, *, history=HISTORY, environment=None,
@@ -191,11 +321,8 @@ class HistoryFixture(unittest.TestCase):
         if runner_options:
             command = [sys.executable, str(RUNNER), str(history), request["op"],
                        *runner_options]
-        completed = subprocess.run(
-            command, input=compact(request) if raw is None else raw,
-            capture_output=True, env=self.environment if environment is None else environment,
-            cwd=self.scratch, timeout=20,
-        )
+        child = self.spawn_history(command, request, history=history, environment=environment, raw=raw)
+        completed = child.finish(timeout=20)
         return completed, self.parse_response(completed, request, row, allow_empty,
                                               preparse_oversize=preparse_oversize)
 
@@ -319,9 +446,8 @@ class HistoryFixture(unittest.TestCase):
         try:
             command = [sys.executable, str(RUNNER), str(HISTORY), request["op"],
                        "--pause-at", target, "--ready", str(ready), "--go", str(go)]
-            child = self.spawn(command, data=compact(request))
-            readable, _, _ = select.select([ready_fd], [], [], 10)
-            self.assertTrue(readable, f"{row}: ready FIFO timed out at {target}")
+            child = self.spawn_history(command, request)
+            self.assertTrue(child.wait_ready(ready_fd, 10), f"{row}: ready FIFO timed out at {target}")
             line = os.read(ready_fd, 4096)
             self.assertEqual(line, f"paused {target}\n".encode(),
                              f"{row}: exact pause handshake")
@@ -426,8 +552,8 @@ class IdentityTests(HistoryFixture):
         self.engine_file()
         request = self.bind_request()
         with self.paused(request, "after-acquire", "H-race") as (first, resume):
-            second = self.spawn([sys.executable, str(HISTORY), "bind"], data=compact(request))
-            readable, _, _ = select.select([second.process.stdout], [], [], 1.0)
+            second = self.spawn_history([sys.executable, str(HISTORY), "bind"], request)
+            readable, _, _ = select.select([second.stdout], [], [], 1.0)
             self.assertFalse(readable, "H-race: B has no receipt during the one-second probe")
             self.assertIsNone(second.process.poll(), "H-race: B remains running after 1.0 s")
             resume()
@@ -625,9 +751,9 @@ class LeaseAndLockTests(HistoryFixture):
             self.assert_ok(completed, response, row)
         return response
 
-    def test_h_flock_before_link(self):
-        self.assertEqual(self.assert_commit_lock("before-link")["seq"], 1,
-                         "H-flock before-link: publication completed under real lock")
+    def test_h_flock_before_native(self):
+        self.assertEqual(self.assert_commit_lock("before-native")["seq"], 1,
+                         "H-flock before-native: publication starts under the real lock")
 
     def test_h_flock_before_rename(self):
         self.assertEqual(self.assert_commit_lock("before-rename")["seq"], 1,
@@ -769,11 +895,11 @@ class SizeTests(HistoryFixture):
         self.assertEqual(json.loads(ledger)["special"], special, "H-size: legal escaped controls")
         self.assertLessEqual(len(ledger.encode("utf-8")), 1048576, "H-size: bounded decoded ledger")
         request = self.save_request(store, ledger_text=ledger)
-        base = compact(request)
+        base = compact(metadata_request(request))
         self.assertLess(len(base), 3145728, "H-size: compact base fits raw-input bound")
         padded = base + b" " * (3145728 - len(base))
         self.assertEqual(len(padded), 3145728, "H-size a: exactly 3 MiB raw stdin")
-        self.assertEqual(json.loads(padded), request, "H-size a: whitespace preserves parsed object")
+        self.assertEqual(json.loads(padded), metadata_request(request), "H-size a: whitespace preserves parsed metadata")
         return request, padded
 
     def ascii_ledger(self, length):
@@ -800,7 +926,7 @@ class SizeTests(HistoryFixture):
         before = self.root_snapshot(store)
         oversized = raw + b" "
         self.assertEqual(len(oversized), 3145729, "H-size b: exactly one byte over")
-        self.assertEqual(json.loads(oversized), request, "H-size b: unchanged parsed object")
+        self.assertEqual(json.loads(oversized), metadata_request(request), "H-size b: unchanged parsed metadata")
         completed, response = self.invoke(request, "H-size b", raw=oversized,
                                           preparse_oversize=True)
         self.assert_refusal(completed, response, "H-size b", "request too large")
@@ -879,7 +1005,8 @@ class SizeTests(HistoryFixture):
         request = self.save_request(store, expect=self.expected_root(receipt), ledger_text="[]")
         before = self.root_snapshot(store)
         completed, response = self.invoke(request, "H-size e")
-        self.assert_refusal(completed, response, "H-size e", "ledger is not a JSON object")
+        self.assert_refusal(completed, response, "H-size e", "native history operation refused")
+        self.assertEqual(completed.native_error, "ledger is not a JSON object")
         self.assertEqual(self.root_snapshot(store), before, "H-size e: root unchanged")
 
 
