@@ -461,6 +461,8 @@ class HistoryFixture(unittest.TestCase):
 
 
 class GrantCleanupTests(HistoryFixture):
+    """Pin cleanup of native grants when a helper is interrupted or killed."""
+
     def test_only_exclusive_holder_sweeps_stale_grants(self):
         store, _, _ = self.seed("stale grant")
         child = self.spawn([sys.executable, str(HISTORY), "bind"], data=compact(self.bind_request()))

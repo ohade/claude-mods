@@ -33,9 +33,8 @@ const { runHistory }: {
 const { historyObject } = await import('../../hooks/history-native')
 
 type Child = { stop: () => Promise<void> }
-const modes = ['non-object', 'before-write', 'roundtrip', 'during-write'] as const
+const modes = ['non-object', 'before-write', 'roundtrip', 'during-write', 'existing-root-timeout'] as const
 type Mode = typeof modes[number]
-const requested = process.argv[2] ?? 'all'
 
 function launch(config: string, children: Child[], { argv, input, env }: ProcessSpawnRequest) {
   const inherited = { ...process.env, CLAUDE_CONFIG_DIR: config, TRACK_LOCK_DIR: undefined, TRACK_LOCK_PROTOCOL: undefined }
@@ -178,9 +177,9 @@ async function checkMode(mode: Mode, config: string, children: Child[]) {
   const objects = join(config, 'state/track/v3', store, 'objects')
   const locks = join(config, 'state/track/locks')
   const text = '{"note":"Check ~/.claude/settings.json"}'
-  let latest: ExpectedRoot = { absent: true }
+  let expect: ExpectedRoot = { absent: true }
 
-  if (mode === 'roundtrip') {
+  if (mode === 'roundtrip' || mode === 'existing-root-timeout') {
     const first = await save(text, { absent: true }, 1)
     assert.equal(first.result.kind, 'ok', 'real first save receipt')
     assert.equal(first.result.response.seq, 1)
@@ -189,7 +188,10 @@ async function checkMode(mode: Mode, config: string, children: Child[]) {
     assert.equal(loaded.body, text, 'real read returns the saved body')
     const digest = loaded.response.root_sha256
     assert.equal(typeof digest, 'string')
-    const expect = { seq: 1, root_sha256: digest as string }
+    expect = { seq: 1, root_sha256: digest as string }
+  }
+
+  if (mode === 'roundtrip') {
     const second = await save('{"note":"second"}', expect, 2)
     assert.equal(second.result.kind, 'ok', 'real second save receipt')
     assert.equal(second.result.response.seq, 2)
@@ -206,7 +208,6 @@ async function checkMode(mode: Mode, config: string, children: Child[]) {
     assert.equal(readdirSync(objects).length, 2, 'only the two successful objects were published')
     const finalDigest = final.response.root_sha256
     assert(typeof finalDigest === 'string')
-    latest = { seq: 2, root_sha256: finalDigest }
   }
 
   if (mode === 'non-object') {
@@ -215,15 +216,14 @@ async function checkMode(mode: Mode, config: string, children: Child[]) {
     assert.deepEqual(operations, [], 'non-object failure occurs before writing an object')
   }
 
-  // Keep the timeout on an existing root as well as the isolated first-write case.
-  if (mode === 'before-write' || mode === 'during-write' || (mode === 'roundtrip' && requested === 'all')) {
+  if (mode === 'before-write' || mode === 'during-write' || mode === 'existing-root-timeout') {
     const blocked = pause()
     const published = readdirSync(objects).sort()
     operations.length = 0
     if (mode === 'before-write') io.pauseRead = blocked.wait
     else io.pauseWrite = blocked.wait
     const startedAt = performance.now()
-    const pending = save('{"note":"cancelled"}', latest, 'seq' in latest ? latest.seq + 1 : 1)
+    const pending = save('{"note":"cancelled"}', expect, 'seq' in expect ? expect.seq + 1 : 1)
     await Promise.race([blocked.reached, pending.then(({ result }) => {
       throw new Error('save never reached the blocked I/O: ' + JSON.stringify(result))
     })])
@@ -246,6 +246,7 @@ async function checkMode(mode: Mode, config: string, children: Child[]) {
   }
 }
 
+const requested = process.argv[2] ?? 'all'
 assert(requested === 'all' || modes.some(mode => mode === requested), 'unknown check mode')
 for (const mode of modes) {
   if (requested !== 'all' && requested !== mode) continue

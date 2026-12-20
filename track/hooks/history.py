@@ -40,7 +40,12 @@ MAX_RESPONSE = 4 * 1024 * 1024 - MAX_ROOT
 MAX_STORE = 4 * 1024 * 1024 + MAX_ROOT
 MAX_INTEGER = 9007199254740991
 HEX = re.compile(r"[0-9a-f]{64}")
-NATIVE_TEMP = re.compile(rf"\.history-{HEX.pattern}\.(grant|complete)")
+NATIVE_PREFIX = ".history-"
+NATIVE_GRANT_SUFFIX = ".grant"
+NATIVE_RECEIPT_SUFFIX = ".complete"
+NATIVE_TEMP = re.compile(
+    rf"{re.escape(NATIVE_PREFIX)}{HEX.pattern}"
+    rf"(?:{re.escape(NATIVE_GRANT_SUFFIX)}|{re.escape(NATIVE_RECEIPT_SUFFIX)})")
 PLUGIN = re.compile(r"[a-z0-9-]{1,64}")
 TOKEN = re.compile(r"[A-Za-z0-9-]{1,64}")
 RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", re.I)
@@ -441,6 +446,11 @@ def block_sigterm():
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
+def native_names(nonce):
+    stem = NATIVE_PREFIX + nonce
+    return stem + NATIVE_GRANT_SUFFIX, stem + NATIVE_RECEIPT_SUFFIX
+
+
 def sweep_stale_grants(directory):
     # Under the exclusive store lock no live reader or writer can own a grant.
     with os.scandir(directory) as entries:
@@ -454,9 +464,7 @@ def sweep_stale_grants(directory):
 def transfer_native(request, locks, parent, disconnected, **work):
     """Keep the flock while Track does I/O. Only a nonce-bound metadata reply can finish."""
     nonce = secrets.token_hex(32)
-    prefix = ".history-" + nonce
-    grant = prefix + ".grant"
-    name = prefix + ".complete"
+    grant_name, receipt_name = native_names(nonce)
     directory = locks["locks"]
     identity = {"protocol": 3, "op": request["op"]}
     if "request_id" in request:
@@ -465,20 +473,20 @@ def transfer_native(request, locks, parent, disconnected, **work):
     try:
         # Don't unwind between creating the grant and claiming its cleanup.
         with block_sigterm():
-            with transactions.open_leaf(directory, grant, writable=True, create=True, exclusive=True):
+            with transactions.open_leaf(directory, grant_name, writable=True, create=True, exclusive=True):
                 owns_grant = True
         deadline = time.monotonic() + 8
         emit({**identity, "phase": "native", "nonce": nonce, **work})
         while transactions.owner_connected(parent, disconnected):
             require(time.monotonic() < deadline, "native history operation timed out")
             try:
-                with transactions.open_leaf(directory, name) as descriptor:
-                    info = transactions.revalidate_leaf(directory, name, descriptor)
+                with transactions.open_leaf(directory, receipt_name) as descriptor:
+                    info = transactions.revalidate_leaf(directory, receipt_name, descriptor)
                     require(stat.S_IMODE(info.st_mode) == 0o600, "invalid native receipt mode")
                     data = os.pread(descriptor, 4097, 0)
                     require(len(data) <= 4096, "native history receipt too large")
                     if data.endswith(b"\n"):
-                        transactions.revalidate_leaf(directory, name, descriptor, info)
+                        transactions.revalidate_leaf(directory, receipt_name, descriptor, info)
                         answer = parse_json(data)
                         require(isinstance(answer, dict), "invalid native history receipt")
                         require(transactions.owner_connected(parent, disconnected), "lock owner is no longer connected")
@@ -491,24 +499,23 @@ def transfer_native(request, locks, parent, disconnected, **work):
     finally:
         if owns_grant:
             with block_sigterm():
-                for temporary in (grant, name):
+                for temporary in (grant_name, receipt_name):
                     with suppress(FileNotFoundError):
                         os.unlink(temporary, dir_fd=directory)
 
 
 def complete_native(config, request):
     """Accept only status metadata for a grant that is still open."""
-    prefix = ".history-" + request["nonce"]
-    name = prefix + ".complete"
+    grant_name, receipt_name = native_names(request["nonce"])
     with lock_namespace(config, create=False) as locks:
         directory = locks["locks"]
-        with transactions.open_leaf(directory, prefix + ".grant") as grant:
-            with transactions.open_leaf(directory, name, writable=True, create=True, exclusive=True) as receipt:
+        with transactions.open_leaf(directory, grant_name) as grant:
+            with transactions.open_leaf(directory, receipt_name, writable=True, create=True, exclusive=True) as receipt:
                 try:
-                    transactions.revalidate_leaf(directory, prefix + ".grant", grant)
+                    transactions.revalidate_leaf(directory, grant_name, grant)
                     transactions.write_all(receipt, encode(request["answer"]) + b"\n")
                 except (OSError, transactions.TransactionError):
-                    os.unlink(name, dir_fd=directory)
+                    os.unlink(receipt_name, dir_fd=directory)
                     raise
     emit({"ok": True, "protocol": 3, "op": "complete", "nonce": request["nonce"]})
 
