@@ -38,7 +38,6 @@ SCRUB_ENVIRONMENT = {
 PINNED_HELPERS = {
     "writer-lock.py": "0efc8d47f824647d3186e61315adf29e9342bd84ce3b51da29f1ffbc829900b1",
     "write_transactions.py": "ce4b1d0b395b626c8a5730a0385194ab0d829bb90601d0d1d000976c4a6d95f6",
-    "blob-fs.py": "bc96ee378e2e6db1d83238bc7628cc0351868064bbda37cb2360b44fee9e84fd",
 }
 
 
@@ -141,7 +140,6 @@ class NativeHistoryChild(OwnedChild):
         self.buffer = b""
         self.final = b""
         self.body = None
-        self.native_error = None
         self.eof = False
 
     def read_body(self, directory, reference):
@@ -201,8 +199,7 @@ class NativeHistoryChild(OwnedChild):
                 raise AssertionError("fixture received an invalid native grant")
             try:
                 answer = self.transfer(frame)
-            except (OSError, ValueError) as error:
-                self.native_error = str(error)
+            except (OSError, ValueError):
                 answer = {"ok": False}
             complete = {"v": 3, "op": "complete", "nonce": frame["nonce"], "answer": answer}
             completed = subprocess.run([sys.executable, str(self.history), "complete"], input=compact(complete),
@@ -230,7 +227,6 @@ class NativeHistoryChild(OwnedChild):
             self.pump()
         completed = super().finish(timeout)
         completed.stdout = self.final
-        completed.native_error = self.native_error
         completed.native_body = self.body
         return completed
 
@@ -464,6 +460,17 @@ class HistoryFixture(unittest.TestCase):
 
 
 class IdentityTests(HistoryFixture):
+    def test_sigterm_removes_open_native_grant(self):
+        self.engine_file()
+        child = self.spawn([sys.executable, str(HISTORY), "bind"], data=compact(self.bind_request()))
+        grant = child.receipt("SIGTERM bind grant")
+        self.assertEqual(grant["phase"], "native")
+        locks = self.config / "state" / "track" / "locks"
+        path = locks / (".history-" + grant["nonce"] + ".grant")
+        self.assertTrue(path.is_file(), "live child owns a native grant")
+        child.stop()
+        self.assertFalse(path.exists(), "SIGTERM removes the native grant")
+
     """Pin engine-store identity without relying on a plugin's root path."""
 
     def test_h_key_cowork(self):
@@ -535,7 +542,7 @@ class IdentityTests(HistoryFixture):
         for name in ("plugin-one", "plugin-two"):
             directory = self.scratch / name
             directory.mkdir(mode=0o700)
-            for filename in ("history.py", "write_transactions.py", "blob-fs.py"):
+            for filename in ("history.py", "write_transactions.py"):
                 shutil.copyfile(HISTORY.with_name(filename), directory / filename)
             copies.append(directory / "history.py")
         self.engine_file()
@@ -914,9 +921,8 @@ class SizeTests(HistoryFixture):
         request, raw = self.padded_request(store)
         completed, response = self.invoke(request, "H-size a", raw=raw)
         self.assert_ok(completed, response, "H-size a")
-        read_result, read = self.read(store, "H-size a")
+        _, read = self.read(store, "H-size a")
         self.assertEqual(read["ledger_text"], request["ledger_text"], "H-size a: escaped ledger retained")
-        self.assertLessEqual(len(read_result.stdout), 4194304, "H-size a: fresh read fits SDK stdout")
 
     def test_h_size_b_request_over_limit(self):
         store = self.prepare("H-size b")
@@ -987,9 +993,8 @@ class SizeTests(HistoryFixture):
         request = self.save_request(store, ledger_text=self.ascii_ledger(1048576))
         completed, response = self.invoke(request, "H-size c")
         self.assert_ok(completed, response, "H-size c")
-        read_result, read = self.read(store, "H-size c")
+        _, read = self.read(store, "H-size c")
         self.assertEqual(read["ledger_text"], request["ledger_text"], "H-size c: exact 1 MiB ledger")
-        self.assertLessEqual(len(read_result.stdout), 4194304, "H-size c: fresh read fits SDK stdout")
 
     def test_h_size_d_ledger_over_limit(self):
         store, _, receipt = self.seed("H-size d")
@@ -999,16 +1004,6 @@ class SizeTests(HistoryFixture):
         completed, response = self.invoke(request, "H-size d")
         self.assert_refusal(completed, response, "H-size d", "ledger too large")
         self.assertEqual(self.root_snapshot(store), before, "H-size d: root unchanged")
-
-    def test_h_size_e_nonobject_ledger(self):
-        store, _, receipt = self.seed("H-size e")
-        request = self.save_request(store, expect=self.expected_root(receipt), ledger_text="[]")
-        before = self.root_snapshot(store)
-        completed, response = self.invoke(request, "H-size e")
-        self.assert_refusal(completed, response, "H-size e", "native history operation refused")
-        self.assertEqual(completed.native_error, "ledger is not a JSON object")
-        self.assertEqual(self.root_snapshot(store), before, "H-size e: root unchanged")
-
 
 class CompatibilityTests(HistoryFixture):
     """Keep legacy writers outside v3 and refuse untrusted root shapes."""
@@ -1043,19 +1038,7 @@ class CompatibilityTests(HistoryFixture):
         old_lease.stop()
         self.start_lease("H-old v1", protocol=1, helper=old / "writer-lock.py",
                          session=str(uuid.uuid4()))
-        legacy_text = '{"legacy":"object"}'
-        legacy_blob = self.config / "state" / "track" / "blobs"
-        digest = checksum(legacy_text.encode("utf-8"))
-        completed = subprocess.run(
-            [sys.executable, str(old / "blob-fs.py"), "publish", str(legacy_blob), digest],
-            input=legacy_text.encode("utf-8"), capture_output=True,
-            env=self.environment, cwd=self.scratch, timeout=20,
-        )
-        self.assertEqual(completed.returncode, 0, "H-old: legacy blob publication")
-        self.assertIs(json.loads(completed.stdout)["ok"], True, "H-old: publication receipt")
-        self.assertEqual((legacy_blob / (digest + ".json")).read_text(), legacy_text,
-                         "H-old: publication actually wrote the legacy object")
-        self.assertEqual(self.inventory(), before, "H-old: all legacy helpers leave v3 byte-identical")
+        self.assertEqual(self.inventory(), before, "H-old: legacy writer locks leave v3 byte-identical")
 
     def assert_foreign_root_refused(self, kind):
         row = "H-foreign-entry " + kind

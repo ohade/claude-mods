@@ -1,7 +1,8 @@
 import { isPlainObject } from './history-receipts'
 
 export const HISTORY_LEDGER_LIMIT = 1024 * 1024
-const READ_LIMIT = 4 * 1024 * 1024
+export const HISTORY_STREAM_LIMIT = 4 * 1024 * 1024
+const READ_LIMIT = HISTORY_STREAM_LIMIT
 const STORE_LIMIT = READ_LIMIT + 64 * 1024
 const RESPONSE_LIMIT = READ_LIMIT - 64 * 1024
 const STORE = /^(plugins|cowork_plugins)--([a-z0-9_-]{1,64}-[0-9a-f]{12})$/
@@ -9,6 +10,7 @@ const DIGEST = /^[0-9a-f]{64}$/
 const utf8 = new TextEncoder()
 
 export type HistoryObject = { checksum: string; bytes: number }
+export type HistorySave = { reference: HistoryObject; text: string }
 export type HistoryNativeFiles = {
   readBytes(path: string, length: number, offset: number): Promise<Uint8Array>
   write(path: string, text: string): Promise<void>
@@ -25,6 +27,16 @@ export async function historyObject(bytes: Uint8Array): Promise<HistoryObject> {
 export const isHistoryObject = (value: unknown): value is HistoryObject =>
   isPlainObject(value) && typeof value.checksum === 'string' && DIGEST.test(value.checksum)
   && typeof value.bytes === 'number' && Number.isSafeInteger(value.bytes) && value.bytes >= 0 && value.bytes <= HISTORY_LEDGER_LIMIT
+
+export function parseNativeGrant(line: string, op: string, requestId: unknown): ({ nonce: string } & Record<string, unknown>) | undefined {
+  const grant: unknown = JSON.parse(line)
+  if (!isPlainObject(grant) || grant.phase !== 'native') return undefined
+  if (grant.protocol !== 3 || grant.op !== op || grant.request_id !== requestId
+      || typeof grant.nonce !== 'string' || !DIGEST.test(grant.nonce)) {
+    throw new Error('invalid native history receipt')
+  }
+  return { ...grant, nonce: grant.nonce }
+}
 
 // JSON.parse checks syntax. The key scan preserves the helper's refusal of
 // duplicates, including keys written with different escape sequences.
@@ -91,14 +103,14 @@ async function readBody(files: HistoryNativeFiles, path: string, reference: Hist
   return text
 }
 
-// Track reads and writes ledger bodies itself. The helper holds the store lock
-// and checks the root and metadata, but cannot tie these file calls to a folder
-// it already opened. A folder swapped during a call can redirect that call.
-// The write is not fsynced. Its rename replaces a file that appears at the
-// final name after the existence check.
+// Ohad's choice, 2026-12-20: Track reads and writes ledger bodies itself so no
+// helper receives their text. The cost he accepted: the store lock and metadata
+// checks cannot tie Track's file calls to an already open directory. A folder
+// swapped during a call can redirect it. The write is not fsynced, and rename
+// replaces a file that appears at the final name after the existence check.
 export async function nativeHistoryBody(files: HistoryNativeFiles, config: string, store: unknown,
-  grant: Record<string, unknown>, save?: { reference: HistoryObject; text: string }): Promise<string | null> {
-  if (typeof store !== 'string' || !STORE.test(store) || typeof grant.nonce !== 'string' || !DIGEST.test(grant.nonce)
+  grant: { nonce: string } & Record<string, unknown>, signal: AbortSignal, save?: HistorySave): Promise<string | null> {
+  if (typeof store !== 'string' || !STORE.test(store)
       || (grant.current !== null && !isHistoryObject(grant.current))
       || typeof grant.read_bytes !== 'number' || !Number.isSafeInteger(grant.read_bytes) || grant.read_bytes < 0) {
     throw new Error('invalid native history grant')
@@ -112,6 +124,7 @@ export async function nativeHistoryBody(files: HistoryNativeFiles, config: strin
   }
 
   checkResponseSize(save.text, grant.read_bytes)
+  parseObject(save.text)
   const path = objectPath(save.reference)
   let existing: string | undefined
   try { existing = await readBody(files, path, save.reference) }
@@ -121,8 +134,10 @@ export async function nativeHistoryBody(files: HistoryNativeFiles, config: strin
     return previous
   }
   const temp = `${directory}/.${save.reference.checksum}.0.${grant.nonce.slice(0, 16)}.tmp`
+  signal.throwIfAborted()
   try {
     await files.write(temp, save.text)
+    signal.throwIfAborted()
     await files.rename(temp, path)
   } catch (error) {
     try { await files.remove(temp) }

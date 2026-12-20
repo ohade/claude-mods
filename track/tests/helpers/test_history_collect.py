@@ -4,6 +4,7 @@ Isolated OS FIXTURE rows over real history.py processes and real writer-lock
 leases in a temporary CLAUDE_CONFIG_DIR. Ages come from the savedAt each save
 request carries; trash ages come from the trashedAt in a trash entry's name.
 """
+import json
 import os
 from pathlib import Path
 import re
@@ -152,7 +153,12 @@ class CollectTests(CollectFixture):
         self.collected("C6")
         [entry] = self.trash_entries()
         request = {"v": 3, "op": "restore", "store": self.store, "session_id": session, "entry": entry}
-        completed, response = self.invoke(request, "C6 restore")
+        # Standalone restore has no native client to complete a transfer.
+        child = self.spawn([sys.executable, str(HISTORY), "restore"], data=compact(request))
+        completed = child.finish()
+        first_line = json.loads(completed.stdout.splitlines()[0])
+        self.assertIs(first_line.get("ok"), True, "C6: standalone restore emits success without a native grant")
+        response = self.parse_response(completed, request, "C6 restore")
         self.assert_ok(completed, response, "C6 restore")
         self.assertEqual((response["seq"], response["root_sha256"]), (receipt["seq"], receipt["root_sha256"]), "C6: the same root returns")
         self.assertEqual(self.trash_entries(), [], "C6: the trash entry was moved back")

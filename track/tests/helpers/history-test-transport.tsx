@@ -2,6 +2,13 @@ import type { ProcessRunResult } from 'claude-code'
 import type { On } from '../kit'
 
 type HistoryObject = { checksum: string; bytes: number }
+type Completion = { ok: boolean; matches?: string[] }
+type TransportOptions = {
+  readReference?: (reference: HistoryObject) => HistoryObject
+  bindCandidates?: (store: string, nonce: string) => Record<string, string>
+  completionExitCode?: (op: string) => number
+  onSilentSave?: () => void
+}
 
 async function referenceOf(text: string): Promise<HistoryObject> {
   const bytes = new Uint8Array(new TextEncoder().encode(text))
@@ -19,9 +26,9 @@ export type HistoryModelInput = {
 // The transport models files. The existing logical ledger oracle runs inside
 // the test process and receives content from those files.
 export function historyTestTransport(on: On, config: string,
-  model: (input: HistoryModelInput) => Promise<ProcessRunResult> | ProcessRunResult) {
+  model: (input: HistoryModelInput) => Promise<ProcessRunResult> | ProcessRunResult, options: TransportOptions = {}) {
   const files = new Map<string, string>()
-  const completions = new Map<string, (allowed: boolean) => void>()
+  const completions = new Map<string, { op: string; finish: (answer: Completion) => void }>()
   const current = new Map<string, HistoryObject>()
   const encoder = new TextEncoder()
   const ns = (store: unknown) => config + '/state/track/v3/' + String(store) + '/objects'
@@ -30,7 +37,9 @@ export function historyTestTransport(on: On, config: string,
   on('fs.read', { path: readPaths }, (_, event) => {
     const text = files.get(event.path)
     if (text === undefined) return { deny: 'ENOENT: fixture history file is missing' }
-    const binary = () => Array.from(encoder.encode(text), byte => String.fromCharCode(byte)).join('')
+    const offset = event.offset ?? 0
+    const end = event.length === undefined ? undefined : offset + event.length
+    const binary = () => Array.from(encoder.encode(text).subarray(offset, end), byte => String.fromCharCode(byte)).join('')
     return { value: event.as === 'bytes' ? { base64: btoa(binary()) } : text }
   })
   on('fs.write', { path: objects }, (_, event) => {
@@ -49,17 +58,25 @@ export function historyTestTransport(on: On, config: string,
   on('process.run', { argv: /\/hooks\/history\.py$/ }, async (_, event) => {
     const wire: Record<string, unknown> = JSON.parse(event.init?.stdin ?? '{}')
     if (wire.op === 'complete') {
-      const finish = completions.get(String(wire.nonce))
-      if (finish === undefined) return { deny: 'fixture completion has no active history grant' }
-      const answer = wire.answer as { ok: boolean }
-      finish(answer.ok === true)
-      return { value: { exitCode: 0, stdout: JSON.stringify({ ok: true, protocol: 3, op: 'complete', nonce: wire.nonce }) + '\n',
+      const completion = completions.get(String(wire.nonce))
+      if (completion === undefined) return { deny: 'fixture completion has no active history grant' }
+      completion.finish(wire.answer as Completion)
+      return { value: { exitCode: options.completionExitCode?.(completion.op) ?? 0, stdout: JSON.stringify({ ok: true, protocol: 3, op: 'complete', nonce: wire.nonce }) + '\n',
         stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     return { value: await model({ argv: event.argv, request: wire, wire, env: event.init?.env }) }
   })
   on('process.spawn', { argv: /\/hooks\/history\.py$/ }, async function* (_, event, next) {
-    const op = event.argv[2]
+    const op = event.argv[2] ?? ''
+    const onSilentSave = options.onSilentSave
+    if (op === 'save' && onSilentSave !== undefined) {
+      await new Promise<void>(resolve => {
+        if (next.signal.aborted) resolve()
+        else next.signal.addEventListener('abort', () => resolve(), { once: true })
+        onSilentSave()
+      })
+      return { value: { code: null, signal: 'SIGTERM' } }
+    }
     const wire: Record<string, unknown> = JSON.parse(event.input ?? '{}')
     const envelope = { protocol: 3, op, ...(wire.request_id !== undefined && { request_id: wire.request_id }) }
     const invoke = (request: Record<string, unknown>) => model({ argv: event.argv, request, wire, env: event.env })
@@ -73,14 +90,18 @@ export function historyTestTransport(on: On, config: string,
         const response = JSON.parse(receipt.stdout)
         if (receipt.exitCode === 0 && response.ok === true && op === 'bind') {
           const store: string = response.store
-          const [kind, key] = store.split('--')
-          files.set(config + '/' + kind + '/store/' + key + '.json', JSON.stringify({ 'v3:bind': { v: 1, nonce: wire.nonce } }))
-          candidates = [store]
+          const bindings = options.bindCandidates?.(store, String(wire.nonce)) ?? { [store]: String(wire.nonce) }
+          for (const [candidate, nonce] of Object.entries(bindings)) {
+            const [kind, key] = candidate.split('--')
+            files.set(config + '/' + kind + '/store/' + key + '.json', JSON.stringify({ 'v3:bind': { v: 1, nonce } }))
+          }
+          candidates = Object.keys(bindings)
         }
         if (receipt.exitCode === 0 && response.ok === true && response.state === 'valid') {
           const { ledger_text: text, ...metadata } = response
           if (typeof text === 'string') {
             reference = await referenceOf(text)
+            reference = options.readReference?.(reference) ?? reference
             current.set(String(wire.session_id), reference)
             files.set(ns(wire.store) + '/' + reference.checksum + '.json', text)
           } else {
@@ -95,20 +116,22 @@ export function historyTestTransport(on: On, config: string,
       }
       if (candidates !== undefined || reference !== null || op === 'save') {
         const nonce = crypto.randomUUID().replaceAll('-', '').repeat(2)
-        const ready = new Promise<boolean>(resolve => completions.set(nonce, resolve))
-        const cancel = () => completions.get(nonce)?.(false)
+        const ready = new Promise<Completion>(finish => completions.set(nonce, { op, finish }))
+        const cancel = () => completions.get(nonce)?.finish({ ok: false })
         next.signal.addEventListener('abort', cancel, { once: true })
-        let allowed: boolean
+        let answer: Completion
         try {
           yield { stream: 'stdout', text: JSON.stringify({ ...envelope, phase: 'native', nonce,
             ...(candidates === undefined ? { current: reference, read_bytes: 1024 } : { candidates }) }) + '\n' }
-          allowed = await ready
+          answer = await ready
         } finally {
           next.signal.removeEventListener('abort', cancel)
           completions.delete(nonce)
         }
-        if (!allowed) {
-          yield { stream: 'stdout', text: JSON.stringify({ ...envelope, ok: false, phase: 'precommit', reason: 'native fixture refused' }) + '\n' }
+        if (!answer.ok || (op === 'bind' && answer.matches?.length !== 1)) {
+          const reason = answer.ok && answer.matches !== undefined && answer.matches.length > 1
+            ? 'store identity ambiguous' : answer.ok ? 'store identity unproven' : 'native fixture refused'
+          yield { stream: 'stdout', text: JSON.stringify({ ...envelope, ok: false, phase: 'precommit', reason }) + '\n' }
           return { value: { code: 1, signal: null } }
         }
       }

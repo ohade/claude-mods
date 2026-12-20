@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import stat
 import sys
 import time
@@ -434,15 +435,22 @@ def transfer_native(request, locks, parent, disconnected, **work):
     """Keep the flock while Track does I/O. Only a nonce-bound metadata reply can finish."""
     nonce = secrets.token_hex(32)
     prefix = ".history-" + nonce
+    grant = prefix + ".grant"
     name = prefix + ".complete"
     directory = locks["locks"]
     identity = {"protocol": 3, "op": request["op"]}
     if "request_id" in request:
         identity["request_id"] = request["request_id"]
-    with transactions.open_leaf(directory, prefix + ".grant", writable=True, create=True, exclusive=True):
-        pass
-    deadline = time.monotonic() + 8
+    owns_grant = False
     try:
+        # Don't unwind between creating the grant and claiming its cleanup.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            with transactions.open_leaf(directory, grant, writable=True, create=True, exclusive=True):
+                owns_grant = True
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        deadline = time.monotonic() + 8
         emit({**identity, "phase": "native", "nonce": nonce, **work})
         while transactions.owner_connected(parent, disconnected):
             require(time.monotonic() < deadline, "native history operation timed out")
@@ -464,11 +472,12 @@ def transfer_native(request, locks, parent, disconnected, **work):
             disconnected.poll(20)
         raise HistoryError("lock owner is no longer connected")
     finally:
-        for temporary in (prefix + ".grant", name):
-            try:
-                os.unlink(temporary, dir_fd=directory)
-            except FileNotFoundError:
-                pass
+        if owns_grant:
+            for temporary in (grant, name):
+                try:
+                    os.unlink(temporary, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
 
 
 def complete_native(config, request):
@@ -890,7 +899,7 @@ def collect_changes(request, config, directories, locks, handles, mutation, list
             "purged_trash": purged_trash, "purged_objects": purged_objects, "kept": kept, "more": more}
 
 
-def run_restore(request, config, directories, mutation, transfer, verify_owner):
+def run_restore(request, config, directories, mutation, verify_owner):
     """Moves one trash entry back to its root while that root is absent."""
     session, entry = request["session_id"], request["entry"]
     name = session + ".json"
@@ -910,8 +919,7 @@ def run_restore(request, config, directories, mutation, transfer, verify_owner):
         try:
             raw, root, digest = stored_root(trash, entry, session)
             require(root["seq"] == int(found.group(2)) and digest == found.group(3), "trash entry name differs")
-            if root["object"] is not None:
-                check_native_object(config, request["store"], directories, transfer, root["object"], root, digest)
+            object_stamp(directories, root["object"])
         except (HistoryError, transactions.TransactionError, OSError, ValueError, UnicodeError) as error:
             raise HistoryError("v3 history damaged: " + str(error)) from error
         verify_trash(config, request["store"], directories, trash)
@@ -970,7 +978,7 @@ def run_locked(request, mutation):
                     if operation == "collect":
                         response = run_collect(request, config, directories, locks, mutation)
                     elif operation == "restore":
-                        response = run_restore(request, config, directories, mutation, transfer, verify_owner)
+                        response = run_restore(request, config, directories, mutation, verify_owner)
                     else:
                         response = run_history(request, config, directories, owner, mutation, transfer, verify_owner)
                     emit(response)
@@ -1009,5 +1017,12 @@ def main(argv):
         os.umask(previous_mask)
 
 
+def stop_on_sigterm(signum, _frame):
+    # Unwind file and lock scopes and keep the exit distinct from a refusal.
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_on_sigterm)
     sys.exit(main(sys.argv[1:]))

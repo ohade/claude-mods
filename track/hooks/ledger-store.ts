@@ -26,8 +26,8 @@ import { SAVED_INDEX, commitSave, nextIndex, patchCompacted, rollbackSave, saved
 import type { SaveJournal, SavedIndex, SavedReads } from './save-journal'
 import { classifyHistoryReceipt, isPlainObject } from './history-receipts'
 import type { HistoryRun, HistoryOp } from './history-receipts'
-import { HISTORY_LEDGER_LIMIT, historyObject, nativeBind, nativeHistoryBody } from './history-native'
-import type { HistoryNativeFiles, HistoryObject } from './history-native'
+import { HISTORY_LEDGER_LIMIT, HISTORY_STREAM_LIMIT, historyObject, nativeBind, nativeHistoryBody, parseNativeGrant } from './history-native'
+import type { HistoryNativeFiles, HistorySave } from './history-native'
 import { STORE_BUDGET, TRACK_QUESTION, SESSION_ID, ANSWER, CLASSIFIER_KEY, EMPTY_LEDGER, IDLE, reason, persistence, savedRevisions, saveRecoveries, writer, gateWrites, ringOwner, noteEvent, gateCache, configDir, sha256Hex, OwnerChanged, ownership, assertOwner, updateLedger } from './track-state'
 import type { LockStream, OwnerToken } from './track-state'
 import { closeLock, guardStates, acquireLock, writeContext, assertWriteOpen, transactionOperation, finishWrite, ensureWriter, LeaseHeldElsewhere } from './writer-lock'
@@ -696,10 +696,13 @@ export async function applyRestored($: EngineInterface, context: WriteContext, i
 }
 
 // TRACK-39 V3: history.py takes the store flock and commits roots. Track reads
-// and publishes ledger objects while that helper holds the flock. History
-// calls start only after this module has closed any separate write grant.
+// and publishes ledger objects under the helper's flock. After cancellation
+// Track starts no new write or rename, and removes an unfinished temporary file.
+// History calls start only after this module has closed any separate write grant.
 export type HistoryExpect = { absent: true } | { seq: number; root_sha256: string }
 export const HISTORY_REQUEST_LIMIT = 3 * 1024 * 1024
+const HISTORY_TIMEOUT_MS = 8000
+const HISTORY_COMPLETION_TIMEOUT_MS = 2000
 export const historyPending = atom({ plugin: 'track', key: 'historyPending' } as const, null as PluginState['track']['historyPending'])
 export const historyBinding = { store: undefined as string | undefined }
 export const HISTORY_COLLECT_INTERVAL_MS = 60 * 60 * 1000
@@ -731,7 +734,7 @@ export class HistoryOutcomePending extends Error {}
 // Only an exit-1 precommit refusal for this exact request is a known failure;
 // any other incomplete or unparseable answer leaves the outcome pending.
 export async function runHistory($: EngineInterface, op: HistoryOp, request: Record<string, unknown>,
-  save?: { reference: HistoryObject; text: string }): Promise<HistoryRun> {
+  save?: HistorySave): Promise<HistoryRun> {
   const config = await configDir($)
   if (!config?.startsWith('/')) return { kind: 'refused', reason: 'history configuration unavailable' }
   const argv = ['python3', `${$.plugin.root}/hooks/history.py`, op]
@@ -739,15 +742,26 @@ export async function runHistory($: EngineInterface, op: HistoryOp, request: Rec
   const env = { CLAUDE_CONFIG_DIR: config }
   try {
     if (op === 'collect') {
-      return classifyHistoryReceipt(op, request, await $.process.run(argv, { stdin: input, timeoutMs: 8000, env }))
+      return classifyHistoryReceipt(op, request, await $.process.run(argv, { stdin: input, timeoutMs: HISTORY_TIMEOUT_MS, env }))
     }
-    return await runNativeHistory($, config, argv, input, env, op, request, save)
+    return await runNativeHistory($, { config, argv, input, env, op, request, save })
   } catch (error) { return { kind: 'pending', cause: `history ${op} did not answer: ${reason(error)}` } }
 }
 
-async function runNativeHistory($: EngineInterface, config: string, argv: string[], input: string, env: Record<string, string>,
-  op: Exclude<HistoryOp, 'collect'>, request: Record<string, unknown>, save?: { reference: HistoryObject; text: string }): Promise<HistoryRun> {
+type NativeHistoryCall = {
+  config: string
+  argv: string[]
+  input: string
+  env: Record<string, string>
+  op: Exclude<HistoryOp, 'collect'>
+  request: Record<string, unknown>
+  save?: HistorySave
+}
+
+async function runNativeHistory($: EngineInterface, { config, argv, input, env, op, request, save }: NativeHistoryCall): Promise<HistoryRun> {
   const stream = $.process.spawn({ argv, input, env })
+  // next() supplies the terminal result. Observe result's separate rejection
+  // so a cancelled or failed spawn cannot leave an unhandled promise.
   void stream.result.catch(() => undefined)
   const files: HistoryNativeFiles = {
     readBytes: async (path, length, offset) => {
@@ -760,7 +774,7 @@ async function runNativeHistory($: EngineInterface, config: string, argv: string
     isMissing: isMissingFile,
   }
   let deadline: ReturnType<EngineInterface['clock']['after']> | undefined
-  let cancelled = false
+  const cancellation = new AbortController()
   const consume = async (): Promise<HistoryRun> => {
     let stdout = ''
     let transferred = false
@@ -780,36 +794,34 @@ async function runNativeHistory($: EngineInterface, config: string, argv: string
         return { ...result, body }
       }
       received[chunk.value.stream] += new TextEncoder().encode(chunk.value.text).length
-      if (received[chunk.value.stream] > 4 * 1024 * 1024) return {
+      if (received[chunk.value.stream] > HISTORY_STREAM_LIMIT) return {
         kind: 'pending', cause: 'history ' + op + (chunk.value.stream === 'stderr' ? ' stderr was truncated' : ' receipt was truncated'),
       }
       if (chunk.value.stream !== 'stdout') continue
       stdout += chunk.value.text
       const end = stdout.indexOf('\n')
       if (end < 0 || transferred) continue
-      const grant: unknown = JSON.parse(stdout.slice(0, end))
-      if (!isPlainObject(grant) || grant.phase !== 'native') continue
-      if (grant.protocol !== 3 || grant.op !== op || grant.request_id !== request.request_id
-          || typeof grant.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(grant.nonce)) throw new Error('invalid native history receipt')
+      const grant = parseNativeGrant(stdout.slice(0, end), op, request.request_id)
+      if (grant === undefined) continue
       stdout = stdout.slice(end + 1)
       transferred = true
       let answer: { ok: boolean; matches?: string[] }
       try {
         if (op === 'bind') answer = { ok: true, matches: await nativeBind(files, config, grant.candidates, request.nonce) }
         else {
-          body = await nativeHistoryBody(files, config, request.store, grant, save)
+          body = await nativeHistoryBody(files, config, request.store, grant, cancellation.signal, save)
           answer = { ok: true }
         }
       } catch (error) {
         transferFailure = `history ${op} native file operation failed: ${reason(error)}`
         answer = { ok: false }
       }
-      if (cancelled) throw new Error('history transfer expired')
+      cancellation.signal.throwIfAborted()
       // A short metadata-only helper records status inside the verified lock
       // folder. It takes no flock because the first helper still holds it.
       const completion = { v: 3, op: 'complete', nonce: grant.nonce, answer }
       const acknowledged = await $.process.run([argv[0]!, argv[1]!, 'complete'],
-        { stdin: JSON.stringify(completion), env, timeoutMs: 2000 })
+        { stdin: JSON.stringify(completion), env, timeoutMs: HISTORY_COMPLETION_TIMEOUT_MS })
       if (acknowledged.exitCode !== 0 || acknowledged.isStdoutTruncated === true || acknowledged.isStderrTruncated === true) {
         throw new Error('native history completion did not answer')
       }
@@ -817,11 +829,11 @@ async function runNativeHistory($: EngineInterface, config: string, argv: string
   }
   try {
     const expired = new Promise<never>((_, reject) => {
-      deadline = $.clock.after(8000, () => reject(new Error('history receipt timed out')))
+      deadline = $.clock.after(HISTORY_TIMEOUT_MS, () => reject(new Error('history receipt timed out')))
     })
     return await Promise.race([consume(), expired])
   } finally {
-    cancelled = true
+    cancellation.abort()
     deadline?.cancel()
     // A lost receipt remains pending. Do not wait behind a stuck next() to
     // cancel the child, which otherwise keeps the flock until its deadline.

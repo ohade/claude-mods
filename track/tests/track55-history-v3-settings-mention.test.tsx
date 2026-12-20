@@ -16,11 +16,21 @@ test('v3 saves and resumes a ledger that mentions a settings file without sendin
   const expected = identifyLedger(input, SESSION)
   const refused: string[] = []
   const processInputs: string[] = []
-  on('process.run', (_, event, next) => {
-    const inputFields = [...event.argv, event.init?.stdin ?? '', ...Object.entries(event.init?.env ?? {}).flat()]
+  const guard = (argv: readonly string[], input: string | undefined, env: Record<string, string> | undefined): boolean => {
+    const inputFields = [...argv, input ?? '', ...Object.entries(env ?? {}).flat()]
     processInputs.push(...inputFields)
-    if (inputFields.every(value => !value.includes(SETTINGS_PATH))) return next(event)
-    refused.push(event.argv[2] ?? event.argv[0] ?? 'process.run')
+    if (inputFields.every(value => !value.includes(SETTINGS_PATH))) return true
+    refused.push(argv[2] ?? argv[0] ?? 'unknown command')
+    return false
+  }
+  const spawns: string[] = []
+  on('process.run', (_, event, next) => {
+    if (guard(event.argv, event.init?.stdin, event.init?.env)) return next(event)
+    return { deny: 'fixture guard refused a settings reference in command input' }
+  })
+  on('process.spawn', async function* (_, event, next) {
+    if (event.argv[1]?.endsWith('/hooks/history.py') && event.argv[2] !== undefined) spawns.push(event.argv[2])
+    if (guard(event.argv, event.input, event.env)) return yield* next(event)
     return { deny: 'fixture guard refused a settings reference in command input' }
   })
 
@@ -33,5 +43,7 @@ test('v3 saves and resumes a ledger that mentions a settings file without sendin
   fixture.clearMemory()
   await fixture.drive($.session.start({ cwd: '/fixture/work', surface: 'terminal', isInteractive: true }))
   expect(fixture.ledger.value, 'v3 resume reconstructs the full ledger').toEqual(expected)
+  expect(refused, 'v3 resume also has zero guard refusals').toEqual([])
+  expect([...new Set(spawns)].sort(), 'the guard observes native bind, read and save').toEqual(['bind', 'read', 'save'])
   expect(processInputs.filter(value => value.includes(SUBJECT)), 'subprocess input contains no ledger subject').toEqual([])
 })

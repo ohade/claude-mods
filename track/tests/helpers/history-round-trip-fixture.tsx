@@ -13,14 +13,19 @@ const reply = (record: Record<string, unknown>, exitCode = 0): ProcessRunResult 
 
 // The fixture models the history helper and engine store. The plugin still
 // chooses its route, writes its checkpoint, and decodes the body on resume.
-export function historyRoundTripFixture(on: On, session: string, config: string, initial: Ledger) {
+type RoundTripOptions = {
+  transport?: Parameters<typeof historyTestTransport>[3]
+  readText?: (text: string) => string
+}
+
+export function historyRoundTripFixture(on: On, session: string, config: string, initial: Ledger, options: RoundTripOptions = {}) {
   const clock = mock.clock(on)
   const ledger = atomStore<Ledger>(on, 'ledger', structuredClone(initial))
   atomStore(on, 'seen', seenOf(initial, session))
-  atomStore(on, 'durability', { isUnsaved: false, reason: '', memorySession: session })
+  const durability = atomStore(on, 'durability', { isUnsaved: false, reason: '', memorySession: session })
   atomStore(on, 'turn', { currentId: 'fixture-turn', gatedTurnId: null, eventOrder: 0 })
   atomStore(on, 'pane', { isOpen: false, hidden: false, closedByPerson: false, autoOpenDone: true })
-  atomStore(on, 'historyPending', null)
+  const pending = atomStore(on, 'historyPending', null)
   const store = pluginStore(on)
   blobPool(on, { configDir: config })
   logs(on)
@@ -38,7 +43,7 @@ export function historyRoundTripFixture(on: On, session: string, config: string,
     if (op === 'bind') return reply({ ...envelope, store: STORE })
     if (op === 'collect') return reply(envelope)
     if (op === 'read') return reply(saved === undefined ? { ...envelope, state: 'absent' } : {
-      ...envelope, state: 'valid', root: saved.root, root_sha256: saved.hash, ledger_text: saved.text,
+      ...envelope, state: 'valid', root: saved.root, root_sha256: saved.hash, ledger_text: options.readText?.(saved.text) ?? saved.text,
     })
     if (op !== 'save' || typeof request.ledger_text !== 'string') {
       return reply({ ...envelope, ok: false, phase: 'precommit', request_id: request.request_id, reason: 'fixture request unsupported' }, 1)
@@ -48,7 +53,7 @@ export function historyRoundTripFixture(on: On, session: string, config: string,
     const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', rootBytes)), byte => byte.toString(16).padStart(2, '0')).join('')
     saved = { root, text: request.ledger_text, hash }
     return reply({ ...envelope, request_id: request.request_id, seq: root.seq, root_sha256: hash })
-  })
+  }, options.transport)
 
   async function drive<T>(call: Promise<T>): Promise<T> {
     let finished = false
@@ -58,7 +63,7 @@ export function historyRoundTripFixture(on: On, session: string, config: string,
     return call
   }
   return {
-    drive, store, ledger,
+    clock, drive, store, ledger, durability, pending,
     clearMemory: () => { ledger.value = structuredClone(EMPTY) },
   }
 }
