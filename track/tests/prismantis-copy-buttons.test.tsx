@@ -90,5 +90,5 @@ test('an answer reply keeps the Prismantis frame when Prismantis offers no reply
   const ui = await drawReply($)
   await fixture.clock.settle()
   expect(await ui.find({ key: 'old-frame' })).toBeDefined()
-  expect(await ui.find({ key: `answer:${A1}` })).toBeDefined()
+  expect(JSON.stringify(await ui.drawn())).toContain('Hi Dana.')
 })
