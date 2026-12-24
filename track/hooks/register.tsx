@@ -10,6 +10,11 @@ declare module 'claude-code' {
       tint: (args: { key: string; color: string | null }) => Promise<void>
     }
   }
+  interface PluginComponents {
+    prismantis: {
+      reply: { text: string; isFirstOfReply: boolean; columns: number; segments: PrismantisSegment[] }
+    }
+  }
 }
 
 import { PANE, TRACK_QUESTION, MARK_ANSWERED, MARK_STEP, TRACK_STEPS, RESTORE_TRACKER, CHECKPOINT, LOOKUP_ROWS, REORDER_STEPS, reason } from './track-state'
