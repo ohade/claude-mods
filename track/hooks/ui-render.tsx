@@ -285,7 +285,6 @@ export async function toolUseRender($: Parameters<ToolUseRenderHook>[0], e: Para
   return next(e)
 }
 
-// What $.ui.render answers where no hook draws the component.
 const isEmptyBox = (tree: RenderElement): boolean => tree.type === 'Box' && (tree.children ?? []).length === 0
 
 // 'ui.render' { component: 'AssistantMessage' }: the registration stays in register.tsx.
@@ -324,9 +323,6 @@ export async function assistantMessageRender($: Parameters<AssistantMessageRende
       parts.push(<Markdown key="after-answers" text={after} />)
       segments.push({ kind: 'markdown', key: 'after-answers', text: after })
     }
-    // Prismantis draws the reply in its own frame from Track's segments and keys. Its component is
-    // asked first, because the buttons of a placed component still work; $.prismantis.reply answers
-    // plain data, so it has none. Track's own tree stays for a session with neither.
     const framed = { text: e.props.text, isFirstOfReply: e.props.isFirstOfReply === true, columns: e.viewport?.columns ?? 100, segments }
     let themed: RenderElement | undefined
     try {

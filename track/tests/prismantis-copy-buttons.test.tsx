@@ -3,9 +3,6 @@ import type { Plugin } from 'claude-code/testing'
 import { EMPTY, SESSION, atomStore, blobPool, logs, pluginStore } from './kit'
 import type { Engine, On } from './kit'
 
-// A button drawn by one mod keeps its press only when that mod draws a component the other
-// places. An answer reply that Track asks for through $.prismantis.reply has no copy buttons, so
-// Track must place Prismantis's reply component wherever Prismantis offers one.
 const DRAWN = '5e5e5e5e-1111-4222-8333-444444444444'
 const A1 = '5e5e5e5e-1111-4222-8333:A1'
 const TEXT = 'Intro line.\n<!-- A1:start -->\n```text\nHi Dana.\n```\n<!-- A1:end -->\nOutro line.'
